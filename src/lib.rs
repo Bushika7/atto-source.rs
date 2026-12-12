@@ -15,6 +15,8 @@ pub mod actor_adt_data_wire_v1;
 pub mod actor_adt_mailbox_v1;
 /// Bounded typed-IR application DATA effect closure.
 pub mod actor_send_effect_graph;
+/// Host-only bounded e-graph and equality-saturation reference; not lowerings.
+pub mod egraph_reference;
 /// Fixed AOT numeric performance probe registry and no-allocation counter reference.
 pub mod perf_probe_registry;
 /// Candidate HTTP async request/resume ABI; no guest imports until verified lowering.
@@ -937,7 +939,7 @@ fn compile_prelexed_mode_with_direct(tokens:Vec<lexer::Token>,logical_path:Optio
     if type_declarations::contains_type_declaration(&original_tokens) {
         type_declarations::parse_tokens(&original_tokens)?;
         return Err(Diagnostic::new(original_tokens[0].pos, "E_UNSUPPORTED",
-            "type declarations require verified union layout and nominal linking before browser Wasm emission"));
+            "type and structural alias declarations require verified type resolution, layout and linking before browser Wasm emission"));
     }
     // Only fully validated actor-local interface methods are attached to
     // an existing actor receive. No generic ActorRef or struct shortcut.
@@ -1320,6 +1322,12 @@ mod abi {
         compile_mode(length, 1, 0)
     }
 
+    /// Explicit closed typed-recovery guest profile; ordinary compilation unchanged.
+    #[no_mangle]
+    pub extern "C" fn compile_typed_recovery_browser_v1(length: i32) -> i32 {
+        compile_mode(length, 7, 0)
+    }
+
     #[no_mangle]
     pub extern "C" fn compile_js(length: i32) -> i32 {
         compile_mode(length, 2, 0)
@@ -1454,6 +1462,7 @@ mod abi {
                 }
             } else { "" };
             let result = match mode {
+                7 => super::typed_overflow_wasm_v1::compile_browser(source),
                 3 => index_facts(source, unit),
                 1 => super::compile_verified_strict(source),
                 2 => super::compile_js(source).map(String::into_bytes),
@@ -1481,6 +1490,9 @@ pub mod virtual_timer_host;
 
 /// Synchronous host-side owner lease runtime adapter; not guest Wasm lowering.
 pub mod owner_lease_runtime_v1;
+
+/// Advisory carrier locality ranking; not guest placement.
+pub mod carrier_topology;
 
 /// Opt-in bounded local nominal enum Wasm dispatch kernel (distinct ABI).
 pub mod nominal_enum_local_dispatch_v1;
