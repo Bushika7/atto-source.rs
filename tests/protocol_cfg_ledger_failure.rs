@@ -6,7 +6,7 @@ use atto_compiler::actor_protocol_typestate::{inspect_source, Response};
 use atto_compiler::protocol_unary_plan_v1::{inspect, Failure, Obligation, Operation};
 use atto_compiler::protocol_unary_cfg_v1::{lower, verify, Block};
 use atto_compiler::protocol_settlement_ir_v1::{self as settlement, Instruction};
-use protocol_session_ledger_v1::{Cancellation, Handle, Ledger, Pending, Rule};
+use protocol_session_ledger_v1::{Cancellation, Handle, Ledger, Pending, Preparation, Rule};
 use std::{collections::BTreeMap, sync::Arc};
 const SOURCE: &str = include_str!("fixtures/actor-protocol-typestate-v1/file-session-static-valid.atto");
 enum Live {
@@ -72,7 +72,7 @@ fn replay(source: &str, target: usize, outcome: Failure, phases: &[usize], rever
                             let Live::Owner(binding, h) = live.remove(&s.site).unwrap() else { panic!("owner"); };
                             assert_eq!(&binding, handle);
                             assert_eq!(h.state(), edge.from.name());
-                            assert!(ledger.prepare(&h, &edge.request).is_none());
+                            assert!(matches!(ledger.prepare_outcome(&h, &edge.request), Preparation::RetiredOrdinal));
                             assert!(!ledger.abort(&h));
                             pc = *retired;
                             break;
@@ -90,7 +90,7 @@ fn replay(source: &str, target: usize, outcome: Failure, phases: &[usize], rever
                         let Live::Owner(binding, h) = live.remove(&s.site).unwrap() else { panic!("owner"); };
                         assert_eq!(&binding, handle);
                         assert_eq!(h.state(), edge.from.name());
-                        let t = ledger.prepare(&h, &edge.request).unwrap();
+                        let Preparation::Prepared(t) = ledger.prepare_outcome(&h, &edge.request) else { panic!("prepare"); };
                         assert!(!ledger.abort(&h));
                         assert!(live.insert(s.site, Live::Pending(ticket.clone(), t, edge.reply.clone())).is_none());
                         if *source == target && outcome == Failure::CallPreparedFailure {
