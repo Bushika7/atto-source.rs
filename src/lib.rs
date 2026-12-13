@@ -162,6 +162,8 @@ pub mod nominal_contract_admission;
 pub mod actor_implements_lower;
 /// Bounded actor protocol source analysis; no guest transition runtime yet.
 pub mod actor_protocol_typestate;
+/// Restricted source-derived protocol outcome metadata; no executable lowering.
+pub mod protocol_unary_plan_v1;
 /// Explicitly unlinked foreign prototypes and source-only exports.
 pub mod visibility_lower;
 /// Direct routine-only and statically specialized named callbacks.
