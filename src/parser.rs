@@ -2968,7 +2968,7 @@ impl Parser {
             (name, Some(self.parse_type()?))
         } else if matches!(self.peek(), Tok::Ident(_))
             && (matches!(self.peek_at(1), Tok::Ident(_))
-                || (matches!(self.word_at(0), Some("Option" | "Result" | "ActorRef" | "Array"))
+                || (matches!(self.word_at(0), Some("Option" | "Result" | "ActorRef" | "Array" | "Future"))
                     && *self.peek_at(1) == Tok::Lt))
         {
             // Recognize generic type-first bindings without treating
@@ -3904,6 +3904,17 @@ impl Parser {
                 self.advance();
                 let body = self.parse_block()?;
                 return Ok(Expr { kind: ExprKind::Task { body, detached: false }, pos });
+            }
+            // Distinguish unavailable typed task syntax from missing suspension.
+            // No typed or synchronous task may fall through to ordinary calls.
+            Tok::Ident(s) if s == "task" && matches!(self.peek_at(1), Tok::Lt | Tok::LBrace) => {
+                if !self.in_suspending {
+                    return Err(Diagnostic::new(pos, "E_SUSPEND", "task requires an explicit suspending callable"));
+                }
+                return Err(unsupported(pos, "typed task expressions"));
+            }
+            Tok::Ident(s) if s == "sync" && self.word_at(1) == Some("task") => {
+                return Err(unsupported(pos, "inline synchronous task expressions"));
             }
             // Ownership is a prefix unary expression, like trap. Its operand
             // may be a name, postfix chain, or a grouped expression; the
