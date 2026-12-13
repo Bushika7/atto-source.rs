@@ -162,6 +162,12 @@ pub mod nominal_contract_admission;
 pub mod actor_implements_lower;
 /// Bounded actor protocol source analysis; no guest transition runtime yet.
 pub mod actor_protocol_typestate;
+/// Restricted source-derived protocol outcome metadata; no executable lowering.
+pub mod protocol_unary_plan_v1;
+/// Restricted protocol outcome CFG; no executable lowering.
+pub mod protocol_unary_cfg_v1;
+/// Logical protocol settlement instructions; not production MIR.
+pub mod protocol_settlement_ir_v1;
 /// Explicitly unlinked foreign prototypes and source-only exports.
 pub mod visibility_lower;
 /// Direct routine-only and statically specialized named callbacks.
@@ -1525,3 +1531,8 @@ pub mod carrier_topology;
 
 /// Opt-in bounded local nominal enum Wasm dispatch kernel (distinct ABI).
 pub mod nominal_enum_local_dispatch_v1;
+
+// Trusted host-only protocol/physical receipt bridge; not guest lowering.
+pub mod protocol_session_ledger_v1;
+pub mod physical_receipt_registry_v1;
+pub mod protocol_physical_bridge_v1;
