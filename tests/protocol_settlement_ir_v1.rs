@@ -26,13 +26,13 @@ fn typed_settlement_covers_every_exit_and_accepts_independent_reordering() {
     let p = inspect(&pair()).unwrap().unwrap();
     let g = cfg::lower(&p).unwrap();
     let mut s = lower(&p, &g).unwrap();
-    assert_eq!(s.exits.len(), 12);
+    assert_eq!(s.exits.len(), 26);
     let exit = s.exits.iter().find(|e| e.source == 5 && e.outcome == Failure::Error).unwrap();
     assert_eq!(exit.instructions, vec![
         Instruction::CancelPending { site: 0, binding: "l".into() },
         Instruction::AbortOwner { site: 1, binding: "ro".into() },
     ]);
-    assert_eq!(s.exits.iter().map(|e| e.instructions.len()).sum::<usize>(), 21);
+    assert_eq!(s.exits.iter().map(|e| e.instructions.len()).sum::<usize>(), 39);
     for exit in &mut s.exits { exit.instructions.reverse(); }
     s.exits.reverse();
     assert_eq!(verify(&p, &g, &s), Ok(()));

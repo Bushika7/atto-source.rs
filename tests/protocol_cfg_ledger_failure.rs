@@ -49,7 +49,7 @@ fn replay(source: &str, target: usize, outcome: Failure, phases: &[usize], rever
     let mut pc = cfg.entry;
     loop {
         match &cfg.blocks[pc] {
-            Block::Step { source, next } => {
+            Block::Step { source, next } | Block::Spawn { source, success: next, .. } | Block::Call { source, success: next, .. } => {
                 let s = &p.steps()[*source];
                 match &s.operation {
                     Operation::Spawn { handle, initial, .. } => {
@@ -78,7 +78,7 @@ fn replay(source: &str, target: usize, outcome: Failure, phases: &[usize], rever
             }
             Block::Await { source, success, error, timeout, cancel } => {
                 if *source == target {
-                    pc = match outcome { Failure::Error => *error, Failure::Timeout => *timeout, Failure::Cancel => *cancel };
+                    pc = match outcome { Failure::Error => *error, Failure::Timeout => *timeout, Failure::Cancel => *cancel, _ => panic!("not await outcome") };
                     break;
                 }
                 let s = &p.steps()[*source];
@@ -150,6 +150,7 @@ fn exercise(source: &str) -> usize {
     let mut count = 0;
     for block in &cfg.blocks {
         let Block::Failure { source: target, outcome, obligations } = block else { continue; };
+        if !matches!(outcome, Failure::Error | Failure::Timeout | Failure::Cancel) { continue; }
         let pending = obligations.iter().filter(|o| matches!(o, Obligation::Pending { .. })).count();
         assert!((1..=2).contains(&pending));
         for i in 0..3usize.pow(pending as u32) {
