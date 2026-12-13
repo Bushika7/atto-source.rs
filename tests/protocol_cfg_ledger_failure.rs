@@ -42,15 +42,44 @@ fn replay(source: &str, target: usize, outcome: Failure, phases: &[usize], rever
         let Response::Unary(reply) = &t.response else { panic!("not unary"); };
         Rule { from: t.from.clone(), request: t.message.clone(), to: t.to.clone(), reply: reply.clone() }
     }).collect();
-    let ledger = Ledger::new(&protocol.initial, "Closed", 3, 512, graph).unwrap();
+    let limit = if outcome == Failure::CallRetired { 3 } else { 512 };
+    let ledger = Ledger::new(&protocol.initial, "Closed", 3, limit, graph).unwrap();
     // Unrelated host authority, not part of the source plan's cleanup set.
     let sentinel = ledger.open().unwrap();
     let mut live = BTreeMap::new();
     let mut pc = cfg.entry;
+    let mut guards = Vec::new();
     loop {
         match &cfg.blocks[pc] {
-            Block::Step { source, next } => {
+            Block::Step { source, next } | Block::Spawn { source, success: next, .. } | Block::Call { source, success: next, .. } => {
                 let s = &p.steps()[*source];
+                // A pre-prepare refusal is injected at the host boundary:
+                // no ledger operation has taken ownership. Retirement and
+                // capacity refusal below are actual ledger transitions.
+                if *source == target {
+                    match (&cfg.blocks[pc], &s.operation, outcome) {
+                        (Block::Spawn { denied, .. }, Operation::Spawn { .. }, Failure::SpawnDenied) => {
+                            while let Some(h) = ledger.open() { guards.push(h); }
+                            assert!(ledger.open().is_none());
+                            pc = *denied;
+                            break;
+                        }
+                        (Block::Call { not_started, .. }, Operation::Call { .. }, Failure::CallNotStarted) => {
+                            pc = *not_started;
+                            break;
+                        }
+                        (Block::Call { retired, .. }, Operation::Call { edge, handle, .. }, Failure::CallRetired) => {
+                            let Live::Owner(binding, h) = live.remove(&s.site).unwrap() else { panic!("owner"); };
+                            assert_eq!(&binding, handle);
+                            assert_eq!(h.state(), edge.from.name());
+                            assert!(ledger.prepare(&h, &edge.request).is_none());
+                            assert!(!ledger.abort(&h));
+                            pc = *retired;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
                 match &s.operation {
                     Operation::Spawn { handle, initial, .. } => {
                         let h = ledger.open().unwrap();
@@ -64,6 +93,11 @@ fn replay(source: &str, target: usize, outcome: Failure, phases: &[usize], rever
                         let t = ledger.prepare(&h, &edge.request).unwrap();
                         assert!(!ledger.abort(&h));
                         assert!(live.insert(s.site, Live::Pending(ticket.clone(), t, edge.reply.clone())).is_none());
+                        if *source == target && outcome == Failure::CallPreparedFailure {
+                            let Block::Call { prepared_failed, .. } = cfg.blocks[pc] else { panic!("call"); };
+                            pc = prepared_failed;
+                            break;
+                        }
                     }
                     Operation::Complete { handle, state } => {
                         let Live::Owner(binding, h) = live.remove(&s.site).unwrap() else { panic!("owner"); };
@@ -78,7 +112,7 @@ fn replay(source: &str, target: usize, outcome: Failure, phases: &[usize], rever
             }
             Block::Await { source, success, error, timeout, cancel } => {
                 if *source == target {
-                    pc = match outcome { Failure::Error => *error, Failure::Timeout => *timeout, Failure::Cancel => *cancel };
+                    pc = match outcome { Failure::Error => *error, Failure::Timeout => *timeout, Failure::Cancel => *cancel, _ => panic!("not await outcome") };
                     break;
                 }
                 let s = &p.steps()[*source];
@@ -133,6 +167,14 @@ fn replay(source: &str, target: usize, outcome: Failure, phases: &[usize], rever
         }
     }
     assert!(live.is_empty() && selected.is_empty());
+    for h in guards { assert!(ledger.abort(&h)); assert!(!ledger.abort(&h)); }
+    if outcome == Failure::CallRetired {
+        // The source session used its third ordinal; issuance is separate.
+        let h = ledger.open().unwrap();
+        assert!(ledger.open().is_none()); // ID limit, not capacity
+        assert!(ledger.abort(&sentinel) && ledger.abort(&h));
+        return;
+    }
     // Exactly two free slots, and the unrelated sentinel remains valid.
     let a = ledger.open().unwrap();
     let b = ledger.open().unwrap();
@@ -150,6 +192,7 @@ fn exercise(source: &str) -> usize {
     let mut count = 0;
     for block in &cfg.blocks {
         let Block::Failure { source: target, outcome, obligations } = block else { continue; };
+        if !matches!(outcome, Failure::Error | Failure::Timeout | Failure::Cancel) { continue; }
         let pending = obligations.iter().filter(|o| matches!(o, Obligation::Pending { .. })).count();
         assert!((1..=2).contains(&pending));
         for i in 0..3usize.pow(pending as u32) {
@@ -170,4 +213,36 @@ fn every_single_session_failure_exit_and_phase() {
 fn every_interleaved_failure_exit_phase_and_cleanup_order() {
     assert_eq!(exercise(&pair()), 99);
     println!("PASS protocol CFG failure replay cases=135 HOST_ONLY");
+}
+
+fn exercise_admission(source: &str, allow_retirement: bool) -> usize {
+    let p = inspect(source).unwrap().unwrap();
+    let cfg = lower(&p).unwrap();
+    let mut count = 0;
+    for block in &cfg.blocks {
+        let Block::Failure { source: target, outcome, obligations } = block else { continue; };
+        match outcome {
+            Failure::SpawnDenied | Failure::CallNotStarted | Failure::CallPreparedFailure => {}
+            // Only the fourth call of this fixture reaches the ordinal limit
+            // of three. Other projected retirement exits are conservative
+            // metadata, not feasible at these fresh-session prefixes.
+            Failure::CallRetired if allow_retirement && *target == 7 => {}
+            _ => continue,
+        }
+        let pending = obligations.iter().filter(|o| matches!(o, Obligation::Pending { .. })).count();
+        for i in 0..3usize.pow(pending as u32) {
+            let phases: Vec<_> = (0..pending).map(|j| i / 3usize.pow(j as u32) % 3).collect();
+            for &reverse in if obligations.len() > 1 { &[false, true][..] } else { &[false][..] } {
+                replay(source, *target, *outcome, &phases, reverse);
+                count += 1;
+            }
+        }
+    }
+    count
+}
+#[test]
+fn admission_failures_replay_actual_ledger_and_injected_pre_prepare_refusal() {
+    assert_eq!(exercise_admission(SOURCE, true), 18);
+    assert_eq!(exercise_admission(&pair(), false), 46);
+    println!("PASS protocol admission replay cases=64 HOST_ONLY");
 }
