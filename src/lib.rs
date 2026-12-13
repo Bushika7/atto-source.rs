@@ -891,3 +891,6 @@ mod abi {
         })
     }
 }
+
+/// Advisory carrier locality ranking; not guest placement.
+pub mod carrier_topology;
