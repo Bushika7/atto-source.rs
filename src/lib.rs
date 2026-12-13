@@ -499,6 +499,22 @@ fn compile_prelexed_mode(tokens: Vec<lexer::Token>, logical_path: Option<&std::p
     return_origin: Option<ReturnOrigin<'_>>) -> Result<Vec<u8>, Diagnostic> {
     if javascript && coverage { return Err(projection_unsupported()); }
     lexer::reject_unsafe_guest_tokens(&tokens)?;
+    // Restore the existing closed scalar specialization without publishing a
+    // receipt for a specialized or project-origin program.
+    if contextual_specialization::present(&tokens) {
+        if coverage || capture.is_some() || return_origin.is_some() {
+            return Err(projection_unsupported());
+        }
+        let typed = contextual_specialization::checked_program(tokens)?;
+        actor_stack_bound::verify(&typed)?;
+        if javascript { return js_scalar::emit(&typed).map(String::into_bytes); }
+        let bytes = wasm::emit(&typed);
+        if bytes.len() > wasm::MAX_OUTPUT {
+            return Err(Diagnostic::new(Pos { line: 1, col: 1 },
+                "E_OUTPUT_LIMIT", "generated module exceeds 1 MiB"));
+        }
+        return Ok(bytes);
+    }
     if allocation_guarantees::present(&tokens) {
         if javascript || coverage || capture.is_some() { return Err(projection_unsupported()); }
         return allocation_guarantees::compile(tokens);
@@ -685,7 +701,7 @@ fn compile_prelexed_mode(tokens: Vec<lexer::Token>, logical_path: Option<&std::p
             _ => {}
         }
     }
-    let program = if target {
+    let mut program = if target {
         let headers = target_syntax::parse_target_declarations(&toks)?;
         if !headers.classes.is_empty() {
             // Out-of-line *immutable class* mtd is executable: translate the
@@ -731,6 +747,12 @@ fn compile_prelexed_mode(tokens: Vec<lexer::Token>, logical_path: Option<&std::p
     // Validate exports against the parsed top-level symbol table, never a
     // lexical occurrence inside a class, nested method or foreign prototype.
     visibility_lower::resolve_exports_with_modules(&mut visibility.exports, &program, &lowered_modules.modules)?;
+    // Only the existing closed collection profile may rewrite the checked AST.
+    // Do not alter source-origin or export-bearing programs.
+    if visibility.exports.is_empty() && return_origin.is_none() && !coverage && capture.is_none() {
+        bounded_set_guest::lower(&mut program);
+        bounded_set_guest::lower_map(&mut program);
+    }
     let typed = match return_origin {
         Some((bodies, origin)) => check::check_with_return_origin(&program, bodies, origin)?,
         None => check::check(&program)?,
