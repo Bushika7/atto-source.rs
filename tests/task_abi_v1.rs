@@ -291,3 +291,30 @@ x.atto_task_close(h);
     assert!(compile("pub fnc main(): int { return await 42; }").is_err());
     assert!(compile("pub susp fnc main(): int { await true; return 42; }").is_err());
 }
+
+#[test]
+fn plain_scalar_task_loop_cooperates_on_existing_fuel_boundaries() {
+    let src = "pub susp fnc main(): int { let n=0; while n < 10000 do n=n+1; done return n; }";
+    let (wasm, bounds) = atto_compiler::compile_with_task_turn_bound(src)
+        .expect("bounded scalar loop");
+    assert_eq!(wasm, compile(src).unwrap());
+    assert_eq!(bounds.len(), 1);
+    let driver = r#"
+const assert = require('node:assert/strict');
+const moduleBytes = require('node:fs').readFileSync(0);
+const mod = new WebAssembly.Module(moduleBytes);
+assert.deepEqual(WebAssembly.Module.imports(mod), []);
+const x = new WebAssembly.Instance(mod, {}).exports;
+const h = x.atto_task_main();
+assert.deepEqual(Array.from({length:3}, () => x.atto_task_resume(h, 0n)), [6,6,0]);
+assert.equal(x.atto_task_result(h), 10000n);
+assert.equal(x.panic_code.value, 0);
+x.atto_task_close(h);
+"#;
+    let mut child = Command::new("node").args(["-e", driver])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().expect("Node required for real loop cooperation test");
+    child.stdin.take().unwrap().write_all(&wasm).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "loop cooperation guest: {}", String::from_utf8_lossy(&output.stderr));
+}
