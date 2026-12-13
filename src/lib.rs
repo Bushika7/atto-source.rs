@@ -121,6 +121,41 @@ pub mod target_typed;
 pub mod type_declarations;
 pub mod wasm;
 
+// Re-register existing source modules retained in the recovery tree.
+// Registration alone is not executable guest admission.
+pub mod perf_probe_registry;
+pub mod browser_http_abi_v1;
+pub mod actor_slab_heap;
+pub mod actor_slab_temporal_heap;
+pub mod temporal_identity_plan_v2;
+pub mod temporal_check_plan_v1;
+pub mod collection_owner_arena;
+pub mod list_pattern_guest;
+pub mod sequence_pattern_fragments;
+pub mod lifetime_regions_v1;
+pub mod lsp_diagnostics;
+mod raw_pointer_slot;
+mod struct_value_guest;
+mod bounded_set_guest;
+mod contextual_ir;
+mod contextual_specialization;
+pub mod pointer_local;
+pub mod control_ref32;
+pub mod host_cooperation_gate;
+pub mod actor_placement;
+pub mod actor_protocol_typestate;
+pub mod protocol_unary_plan_v1;
+pub mod protocol_unary_cfg_v1;
+pub mod buffered_stdio;
+mod static_stdio_display;
+pub mod runtime_parking_effects;
+pub mod actor_scalar_signature;
+pub mod v2;
+pub mod phase_locked_release;
+pub mod phase_locked_interval;
+pub mod virtual_timer_host;
+pub mod owner_lease_runtime_v1;
+
 pub use diag::{Diagnostic, Pos};
 
 pub const SOURCE_CAP: usize = 64 * 1024;
