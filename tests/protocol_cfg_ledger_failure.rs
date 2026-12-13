@@ -32,7 +32,7 @@ fn pair() -> String {
         }
     "#)
 }
-fn replay(source: &str, target: usize, outcome: Failure, phases: &[usize], reverse: bool) {
+fn replay(source: &str, target: usize, outcome: Failure, phases: &[usize], reverse: bool, race: bool) {
     let index = inspect_source(source).unwrap().unwrap();
     let p = inspect(source).unwrap().unwrap();
     let cfg = lower(&p).unwrap();
@@ -159,7 +159,28 @@ fn replay(source: &str, target: usize, outcome: Failure, phases: &[usize], rever
             Instruction::CancelPending { site, binding } => {
                 let Live::Pending(name, t, reply) = live.remove(&site).unwrap() else { panic!("pending obligation"); };
                 assert_eq!(name, binding);
-                assert_eq!(ledger.cancel_outcome(&t), selected.remove(&site).unwrap());
+                let expected = selected.remove(&site).unwrap();
+                if race && site == p.steps()[target].site {
+                    let gate = std::sync::Barrier::new(2);
+                    let (delivered, canceled) = std::thread::scope(|scope| {
+                        let a = scope.spawn(|| { gate.wait(); ledger.reply(&t, &reply) });
+                        let b = scope.spawn(|| { gate.wait(); ledger.cancel_outcome(&t) });
+                        (a.join().unwrap(), b.join().unwrap())
+                    });
+                    if let Some(h) = delivered {
+                        // Test coordinator owns the actual returned successor.
+                        // A rejected cancellation alone is never a receipt.
+                        assert_eq!(expected, Cancellation::Committed);
+                        assert_eq!(canceled, Cancellation::Rejected);
+                        let Operation::Await { edge, .. } = &p.steps()[target].operation else { panic!("await"); };
+                        assert_eq!(h.state(), edge.to.name());
+                        assert!(ledger.abort(&h) && !ledger.abort(&h));
+                    } else {
+                        assert_eq!(canceled, expected);
+                    }
+                } else {
+                    assert_eq!(ledger.cancel_outcome(&t), expected);
+                }
                 assert_eq!(ledger.cancel_outcome(&t), Cancellation::Rejected);
                 assert!(!ledger.admit(&t) && !ledger.commit(&t));
                 assert!(ledger.reply(&t, &reply).is_none());
@@ -186,7 +207,7 @@ fn replay(source: &str, target: usize, outcome: Failure, phases: &[usize], rever
     assert!(ledger.abort(&a) && ledger.abort(&b) && ledger.abort(&c));
 }
 
-fn exercise(source: &str) -> usize {
+fn exercise(source: &str, race: bool) -> usize {
     let p = inspect(source).unwrap().unwrap();
     let cfg = lower(&p).unwrap();
     let mut count = 0;
@@ -198,7 +219,7 @@ fn exercise(source: &str) -> usize {
         for i in 0..3usize.pow(pending as u32) {
             let phases: Vec<_> = (0..pending).map(|j| i / 3usize.pow(j as u32) % 3).collect();
             for &reverse in if obligations.len() > 1 { &[false, true][..] } else { &[false][..] } {
-                replay(source, *target, *outcome, &phases, reverse);
+                replay(source, *target, *outcome, &phases, reverse, race);
                 count += 1;
             }
         }
@@ -207,11 +228,11 @@ fn exercise(source: &str) -> usize {
 }
 #[test]
 fn every_single_session_failure_exit_and_phase() {
-    assert_eq!(exercise(SOURCE), 36);
+    assert_eq!(exercise(SOURCE, false), 36);
 }
 #[test]
 fn every_interleaved_failure_exit_phase_and_cleanup_order() {
-    assert_eq!(exercise(&pair()), 99);
+    assert_eq!(exercise(&pair(), false), 99);
     println!("PASS protocol CFG failure replay cases=135 HOST_ONLY");
 }
 
@@ -233,7 +254,7 @@ fn exercise_admission(source: &str, allow_retirement: bool) -> usize {
         for i in 0..3usize.pow(pending as u32) {
             let phases: Vec<_> = (0..pending).map(|j| i / 3usize.pow(j as u32) % 3).collect();
             for &reverse in if obligations.len() > 1 { &[false, true][..] } else { &[false][..] } {
-                replay(source, *target, *outcome, &phases, reverse);
+                replay(source, *target, *outcome, &phases, reverse, false);
                 count += 1;
             }
         }
@@ -245,4 +266,11 @@ fn admission_failures_replay_actual_ledger_and_injected_pre_prepare_refusal() {
     assert_eq!(exercise_admission(SOURCE, true), 18);
     assert_eq!(exercise_admission(&pair(), false), 46);
     println!("PASS protocol admission replay cases=64 HOST_ONLY");
+}
+
+#[test]
+fn every_await_failure_races_actual_reply_with_cleanup() {
+    assert_eq!(exercise(SOURCE, true), 36);
+    assert_eq!(exercise(&pair(), true), 99);
+    println!("PASS protocol reply versus cleanup cases=135 HOST_ONLY");
 }
