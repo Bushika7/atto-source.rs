@@ -3528,6 +3528,23 @@ impl Parser {
         while *self.peek() == Tok::PipeGt {
             let pos = self.pos();
             self.advance();
+            // Preserve the historical explicit ready-value pipeline spelling.
+            // Use the same checked suspension AST as prefix await; never
+            // lower an unmarked caller to a plain int cast.
+            if self.eat_word("await") {
+                if !self.in_suspending {
+                    return Err(Diagnostic::new(pos, "E_SUSPEND",
+                        "await requires an explicit suspending callable"));
+                }
+                if matches!(self.peek(), Tok::LParen | Tok::Lt | Tok::Dot) {
+                    return Err(Diagnostic::new(self.pos(), "E_SYNTAX",
+                        "pipeline await takes only the left-hand value"));
+                }
+                self.grow(1)?;
+                links += 1;
+                c = Expr { kind: ExprKind::Await(Box::new(c)), pos };
+                continue;
+            }
             let stage = self.parse_postfix()?;
             let (name, mut args) = match stage.kind {
                 ExprKind::Var(name) => (name, Vec::new()),
@@ -3899,7 +3916,7 @@ impl Parser {
                 let operand = self.parse_unary()?;
                 return Ok(Expr { kind: ExprKind::Await(Box::new(operand)), pos });
             }
-            Tok::Ident(s) if s == "await" => return Err(unsupported(pos, "'await' outside suspending callable")),
+            Tok::Ident(s) if s == "await" => return Err(Diagnostic::new(pos, "E_SUSPEND", "await requires an explicit suspending callable")),
             Tok::Ident(s) if s == "task" && self.in_suspending && *self.peek_at(1) == Tok::LBrace => {
                 self.advance();
                 let body = self.parse_block()?;
