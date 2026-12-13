@@ -4820,6 +4820,7 @@ impl<'a> FnCx<'a> {
                 ));
             }
             self.moved.insert(slot, Some(e.pos));
+        }
         Ok(v)
     }
 
