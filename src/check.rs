@@ -21,6 +21,7 @@ mod binding_permissions;
 use binding_permissions::BindingPermissions;
 mod loan_liveness;
 pub mod typed_cfg_census;
+pub mod scalar_frame_events;
 pub mod lambda_types;
 mod direct_lambda;
 mod task_desugar;
