@@ -615,6 +615,9 @@ struct FnCx<'a> {
     /// > 0 while checking an isolated defer/recover body.
     cleanup_depth: u32,
     cleanup_io_shadow: [bool; 3],
+    // Catch payloads are not exposed by this legacy profile, but their names
+    // still shadow sealed intrinsic namespaces inside the handler.
+    catch_integer_shadow: bool,
     telemetry_aliases: Vec<String>,
     /// Cursor binder of the recovery callback being checked.
     recover_cursor: Option<String>,
@@ -2866,6 +2869,7 @@ impl<'a> FnCx<'a> {
             unwind: None,
             cleanup_depth: 0,
             cleanup_io_shadow: [false; 3],
+            catch_integer_shadow: false,
             telemetry_aliases: Vec::new(),
             recover_cursor: None,
             recover_error: None,
@@ -3341,7 +3345,13 @@ impl<'a> FnCx<'a> {
                     // Conservative ownership: the handler and finally see
                     // every move the body might have made before failing.
                     let catch = match catch {
-                        Some((_binder, handler)) => Some(self.scoped(handler)?),
+                        Some((binder, handler)) => {
+                            let outer = self.catch_integer_shadow;
+                            self.catch_integer_shadow = outer || binder == "Integer";
+                            let result = self.scoped(handler);
+                            self.catch_integer_shadow = outer;
+                            Some(result?)
+                        },
                         None => None,
                     };
                     let finally = match finally {
@@ -5894,7 +5904,7 @@ impl<'a> FnCx<'a> {
         // arbitrary static dispatch. A shadowed receiver cannot grant access.
         if matches!(&base.kind, ExprKind::Var(n) if n == "Integer") && matches!(name, "rem" | "mod") {
             if self.lookup("Integer").is_some() || self.cleanup_io_shadow[2]
-                || self.catch_views.iter().any(|(binder, _)| binder == "Integer")
+                || self.catch_integer_shadow
                 || self.g.names.contains_key("Integer") || self.g.class("Integer").is_some()
                 || self.g.actor("Integer").is_some() || self.g.enum_("Integer").is_some()
                 || self.g.type_names.iter().any(|(n, _)| n == "Integer")
