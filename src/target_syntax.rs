@@ -1225,11 +1225,16 @@ pub(crate) fn complete_file_classes_v2(toks: &[Token]) -> R<Option<Vec<Token>>> 
         (Tok::Ident(a), Tok::Ident(b)) if a == "declare" && (b == "class" || b == "pub"))) {
         return Ok(None);
     }
-    let mut headers = parse_target_declarations_normalized(toks, true)?;
     let pos = toks.first().map_or(Pos::default(), |t| t.pos);
+    // This retained parser revision has no separate typed import/constant
+    // inventory. Keep the closed-file completion boundary conservative;
+    // no import or const token is admitted by this restricted route.
+    if toks.iter().any(|t| matches!(&t.tok, Tok::Ident(name) if name == "import" || name == "const")) {
+        return Err(Diagnostic::new(pos, "E_UNSUPPORTED", "v2 file completion does not admit imports or const declarations"));
+    }
+    let mut headers = parse_target_declarations_normalized(toks, true)?;
     if headers.class_forwards.is_empty() || headers.namespace.is_some() ||
-        !headers.imports.is_empty() || !headers.mixed_imports.is_empty() ||
-        !headers.const_imports.is_empty() || !headers.constants.is_empty() ||
+        !headers.imports.is_empty() ||
         !headers.actors.is_empty() || !headers.definitions.is_empty() ||
         !headers.struct_forwards.is_empty() || !headers.state_owners.is_empty() ||
         !headers.classes.is_empty() {
