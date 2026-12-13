@@ -5,6 +5,7 @@ mod protocol_session_ledger_v1;
 use atto_compiler::actor_protocol_typestate::{inspect_source, Response};
 use atto_compiler::protocol_unary_plan_v1::{inspect, Failure, Obligation, Operation};
 use atto_compiler::protocol_unary_cfg_v1::{lower, verify, Block};
+use atto_compiler::protocol_settlement_ir_v1::{self as settlement, Instruction};
 use protocol_session_ledger_v1::{Cancellation, Handle, Ledger, Pending, Rule};
 use std::{collections::BTreeMap, sync::Arc};
 const SOURCE: &str = include_str!("fixtures/actor-protocol-typestate-v1/file-session-static-valid.atto");
@@ -109,17 +110,19 @@ fn replay(source: &str, target: usize, outcome: Failure, phases: &[usize], rever
         }
     }
     assert!(phase_iter.next().is_none());
-    let mut cleanup = obligations.clone();
-    if reverse { cleanup.reverse(); }
-    for obligation in cleanup {
-        match obligation {
-            Obligation::Owner { site, binding } => {
+    let mut program = settlement::lower(&p, &cfg).unwrap();
+    if reverse { for exit in &mut program.exits { exit.instructions.reverse(); } }
+    settlement::verify(&p, &cfg, &program).unwrap();
+    let exit = program.exits.into_iter().find(|exit| exit.block == pc).unwrap();
+    for instruction in exit.instructions {
+        match instruction {
+            Instruction::AbortOwner { site, binding } => {
                 let Live::Owner(name, h) = live.remove(&site).unwrap() else { panic!("owner obligation"); };
                 assert_eq!(name, binding);
                 assert!(ledger.abort(&h));
                 assert!(!ledger.abort(&h) && !ledger.complete(&h));
             }
-            Obligation::Pending { site, binding } => {
+            Instruction::CancelPending { site, binding } => {
                 let Live::Pending(name, t, reply) = live.remove(&site).unwrap() else { panic!("pending obligation"); };
                 assert_eq!(name, binding);
                 assert_eq!(ledger.cancel_outcome(&t), selected.remove(&site).unwrap());
