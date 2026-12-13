@@ -27,6 +27,7 @@ mod direct_lambda;
 mod task_desugar;
 mod task_plan;
 pub use task_plan::MAX_TASK_SLOTS;
+pub(crate) use task_plan::{task_slot_offset, TASK_FRAME_BYTES};
 pub mod callable_ir;
 
 /// Conservative proof over a closed typed tree; no calls, locals, casts,
@@ -66,6 +67,13 @@ pub const MAX_STRING_DATA: usize = 32 * 1024;
 // This does not grant unsupported generic storage or import resolution.
 fn is_reserved_collection_or_loan_name(name: &str) -> bool {
     crate::prelude::protected_identity(name)
+}
+
+/// Canonical declaration-name admission shared with bounded typed guest profiles.
+/// An early specialized lowerer must not bypass builtin identity reservation.
+pub(crate) fn reserved_top_level_function_name(name: &str) -> bool {
+    matches!(name, "And" | "Or" | "Xor" | "stdio" | "Ok" | "Err" | "Some" | "None")
+        || is_reserved_collection_or_loan_name(name)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
