@@ -328,6 +328,8 @@ pub enum TSuspend {
     Call { function: u32, args: Vec<TE> },
     /// `await future`: park until the Future<int> token settles.
     Await(TE),
+    /// Await an already-ready integer, with an actual cooperative turn boundary.
+    ReadyInt(TE),
     /// `task { }` / `do task { }`: start a synthetic suspending callable.
     Spawn { function: u32, args: Vec<TE>, detached: bool },
     /// `await sleeper(ms)`: park on a host reactor timer.
@@ -345,6 +347,8 @@ pub enum TTaskStep {
     Jump { to: u32, back: bool },
     /// Persist locals, publish the request, return the step status.
     Suspend(TSuspend),
+    /// Evaluate once, preserve any result in a frame slot, and cooperate.
+    ReadyInt { value: TE, dest: Option<u32> },
     /// First step after a suspension: store the host-delivered wake value.
     Receive { dest: u32, ty: Type },
     Return(Option<TE>),
@@ -2723,7 +2727,7 @@ fn pure_stmts(body: &[TStmt], pure_indices: &BTreeSet<u32>) -> bool {
 pub(crate) fn suspend_operands(op: &TSuspend) -> Vec<&TE> {
     match op {
         TSuspend::Call { args, .. } | TSuspend::Spawn { args, .. } => args.iter().collect(),
-        TSuspend::Await(v) | TSuspend::Sleep(v) => vec![v],
+        TSuspend::Await(v) | TSuspend::ReadyInt(v) | TSuspend::Sleep(v) => vec![v],
     }
 }
 
@@ -5622,9 +5626,12 @@ impl<'a> FnCx<'a> {
                     let v = self.value(op);
                     self.consuming_future = false;
                     let v = v?;
+                    if v.ty == Type::Int {
+                        return Ok((TSuspend::ReadyInt(v), Type::Int));
+                    }
                     if v.ty != Type::FutureInt {
                         return Err(type_err(op.pos, format!(
-                            "await needs a Future<int>, a susp call or sleeper(..), not {}", self.tn(v.ty))));
+                            "await needs int, a Future<int>, a susp call or sleeper(..), not {}", self.tn(v.ty))));
                     }
                     // Affine receipt (core_future_ownership): consumed exactly once.
                     if let TExpr::Local(slot) = v.e {

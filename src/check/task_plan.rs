@@ -118,6 +118,11 @@ impl Planner<'_> {
             return Ok(());
         }
         match s {
+            TStmt::Suspend { op: TSuspend::ReadyInt(value), dest } => {
+                // A ready value is not a host result or a Future handle.
+                // No Receive step: the already-computed value survives in its slot.
+                self.push(TTaskStep::ReadyInt { value: value.clone(), dest: *dest });
+            }
             TStmt::Suspend { op, dest } => {
                 self.push(TTaskStep::Suspend(op.clone()));
                 if let Some(dest) = *dest {

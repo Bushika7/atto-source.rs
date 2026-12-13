@@ -264,3 +264,30 @@ for(const i of [0,Math.floor(count/2),count-1]){
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success(), "frame arena capacity regression: {}", String::from_utf8_lossy(&output.stderr));
 }
+
+#[test]
+fn ready_integer_await_is_a_real_cooperative_turn_and_preserves_value() {
+    let src = "pub susp fnc main(): int { val n=40; val a=await n; await 7; return await (a + 2); }";
+    let wasm = compile(src).expect("compile ready-int await");
+    let driver = r#"
+const assert = require('node:assert/strict');
+const mod = new WebAssembly.Module(require('node:fs').readFileSync(0));
+assert.deepEqual(WebAssembly.Module.imports(mod), []);
+const x = new WebAssembly.Instance(mod, {}).exports;
+const h = x.atto_task_main();
+const statuses = [];
+for (let i=0;i<4;i++) statuses.push(x.atto_task_resume(h, 0n));
+assert.deepEqual(statuses, [6,6,6,0]);
+assert.equal(x.atto_task_result(h),42n);
+assert.equal(x.panic_code.value,0);
+x.atto_task_close(h);
+"#;
+    let mut child = Command::new("node").args(["-e", driver])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().expect("Node required for real cooperative guest test");
+    child.stdin.take().unwrap().write_all(&wasm).unwrap();
+    let output=child.wait_with_output().unwrap();
+    assert!(output.status.success(), "cooperative guest: {}", String::from_utf8_lossy(&output.stderr));
+    assert!(compile("pub fnc main(): int { return await 42; }").is_err());
+    assert!(compile("pub susp fnc main(): int { await true; return 42; }").is_err());
+}
