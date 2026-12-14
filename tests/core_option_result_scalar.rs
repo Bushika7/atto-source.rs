@@ -269,6 +269,7 @@ fn immutable_positive_divisor_guard_executes_and_does_not_leak() {
     "#;
     execute_guest(&compile(source).expect("positive immutable divisor"), 42);
     let denied = [
+        "fnc f(int mut d): int { if d <= 0 then return 0; fi d = 0; return 7 / d; } pub fnc main(): int { return f(1); }",
         "fnc f(int d): int { return 7 / d; } pub fnc main(): int { return f(1); }",
         "fnc f(int d): int { if d < 0 then return 0; fi return 7 / d; } pub fnc main(): int { return f(1); }",
         "fnc f(int d, bool x): int { if d <= 0 && x then return 0; fi return 7 / d; } pub fnc main(): int { return f(1,true); }",

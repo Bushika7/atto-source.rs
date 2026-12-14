@@ -3126,25 +3126,35 @@ impl<'a> FnCx<'a> {
         checked
     }
 
-    // Derive only facts that follow from a *false* typed condition. For OR,
-    // both operands are false. No facts for AND, calls, or mutable bindings.
-    fn note_false_positive_guard(&mut self, cond: &TE) {
-        match &cond.e {
-            TExpr::Bin(BinOp::Or, a, b) => {
-                self.note_false_positive_guard(a);
-                self.note_false_positive_guard(b);
-            }
-            TExpr::Bin(BinOp::Le, a, b) if matches!(&b.e, TExpr::I64(0)) => {
-                if let TExpr::Local(slot) = &a.e {
-                    if *slot < self.nparams && a.ty == Type::Int
-                        && self.scopes[0].iter().any(|l| l.slot == *slot
-                            && !l.mutable && l.ty == Type::Int && l.mail.is_none())
-                    {
-                        self.positive_divisor_params.insert(*slot);
+    // Only checked source conditions on immutable, by-value scalar parameters
+    // can refine a divisor. The typed statement has already been admitted.
+    // Walk a bounded OR spine iteratively; a false conjunction gives no fact.
+    fn note_false_positive_guard(&mut self, cond: &Expr) {
+        let mut work = vec![cond];
+        let mut fuel = 1024;
+        while let Some(expr) = work.pop() {
+            if fuel == 0 { break; }
+            fuel -= 1;
+            match &expr.kind {
+                ExprKind::Binary(BinOp::Or, a, b) => {
+                    work.push(a);
+                    work.push(b);
+                }
+                ExprKind::Binary(BinOp::Le, a, b)
+                    if matches!(&b.kind, ExprKind::Int(Some(0))) => {
+                    if let ExprKind::Var(name) = &a.kind {
+                        if let Some(l) = self.lookup(name) {
+                            if l.slot < self.nparams && !l.mutable
+                                && l.ty == Type::Int && l.mail.is_none()
+                            {
+                                let slot = l.slot;
+                                self.positive_divisor_params.insert(slot);
+                            }
+                        }
                     }
                 }
+                _ => {}
             }
-            _ => {}
         }
     }
 
@@ -3166,10 +3176,13 @@ impl<'a> FnCx<'a> {
             // A direct, unconditional return is deliberately narrower than
             // the general returns() predicate (which also includes unwind).
             // No fact escapes this statement list or either branch.
-            if let TStmt::If(arms, None) = &lowered {
-                if let [(condition, arm)] = arms.as_slice() {
-                    if matches!(arm.as_slice(), [TStmt::Return(_)]) {
-                        self.note_false_positive_guard(condition);
+            if self.scopes.len() == 2 && matches!(self.owner, Owner::TopLevel)
+                && !self.suspending && self.cleanup_depth == 0 {
+                if let Stmt::If { arms, otherwise: None, .. } = stmt {
+                    if let [(condition, arm)] = arms.as_slice() {
+                        if matches!(arm.as_slice(), [Stmt::Return(..)]) {
+                            self.note_false_positive_guard(condition);
+                        }
                     }
                 }
             }
