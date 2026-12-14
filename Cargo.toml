@@ -435,3 +435,7 @@ path = "tests/physical_receipt_race_product_v1.rs"
 [[test]]
 name = "pool_physical_receipt_product_v1"
 path = "tests/pool_physical_receipt_product_v1.rs"
+
+[[test]]
+name = "physical_retirement_observer_race_v1"
+path = "tests/physical_retirement_observer_race_v1.rs"
