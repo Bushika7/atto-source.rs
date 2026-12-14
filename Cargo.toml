@@ -295,6 +295,10 @@ name = "scoped_using_timeout_gate"
 path = "tests/scoped_using_timeout_gate.rs"
 
 [[test]]
+name = "v2_scoped_resources"
+path = "tests/v2_scoped_resources.rs"
+
+[[test]]
 name = "sequence_v2_ellipsis_lexer"
 path = "tests/sequence_v2_ellipsis_lexer.rs"
 
