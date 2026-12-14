@@ -180,7 +180,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(cases, 368);
+        assert_eq!(cases, 376);
     }
 
     fn retry<T>(mut f: impl FnMut() -> Result<T, Error>) -> Result<T, Error> {
