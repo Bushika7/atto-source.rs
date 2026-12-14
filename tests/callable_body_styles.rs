@@ -87,3 +87,22 @@ fn nested_braced_if_does_not_steal_outer_keyword_elif() {
     assert!(compile(&missing).is_err(), "{missing}");
   }
 }
+
+#[test]
+fn move_alias_preserves_transfer_and_rejects_invalid_spacing() {
+  let src = "pub fnc main(): int { val x = 42; val y = take! x; return y; }";
+  assert_eq!(compile(src).unwrap(), compile(&src.replace("take!", "move!")).unwrap());
+  for path in [
+    include_str!("fixtures/fail/move-bang-active-loan.atto"),
+    include_str!("fixtures/fail/move-bang-use-after-transfer.atto"),
+    include_str!("fixtures/fail/move-bang-missing-separator.atto"),
+  ] {
+    let expected = path.lines().next().unwrap().strip_prefix("// expect-error: ").unwrap();
+    assert_eq!(compile(path).unwrap_err().code, expected);
+  }
+  assert_eq!(compile("pub fnc main(): int { val x = 42; return move ! x; }").unwrap_err().code,
+    "E_BANG_KEYWORD_WHITESPACE");
+  assert!(compile("pub fnc main(): int { val move = 42; return move; }").is_ok());
+  assert_eq!(compile(include_str!("fixtures/pass/move-bang-owned-class.atto")).unwrap(),
+    compile(&include_str!("fixtures/pass/move-bang-owned-class.atto").replace("move!", "take!")).unwrap());
+}

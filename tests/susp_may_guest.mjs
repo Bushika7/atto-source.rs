@@ -40,6 +40,20 @@ try {
  console.log('SUSP_MAY_READY_INT PASS result=42 cooperative_turns=1 external_request=0 unmarked_rejected=1');
 
  if (!process.argv.includes('--ready-int-only')) {
+ // Real owned-class move/take equality and guest execution.
+ const moveSource=readFileSync(new URL('./fixtures/pass/move-bang-owned-class.atto',import.meta.url),'utf8');
+ let moveBytes;
+ for(const op of ['move!','take!']){
+  const input=join(work,'transfer-'+op.slice(0,-1)+'.atto'),output=input+'.wasm';
+  writeFileSync(input,moveSource.replace('move!',op));
+  const run=spawnSync(attoc,[input,'-o',output],{encoding:'utf8',timeout:30000,maxBuffer:1<<20});
+  assert.ifError(run.error);assert.equal(run.signal,null);assert.equal(run.status,0,run.stderr);
+  const bytes=readFileSync(output);
+  if(moveBytes)assert.deepEqual(bytes,moveBytes);else moveBytes=bytes;
+  const guest=new WebAssembly.Instance(new WebAssembly.Module(bytes),{}).exports;
+  assert.equal(guest.main(),42n);assert.equal(guest.panic_code.value,0);
+  console.log('TRANSFER_ALIAS_GUEST PASS',op);
+ }
  // Observe branch selection, not just parser admission. Each outer
  // keyword arm and nested braced arm has a distinct wrong-path value.
  for(const [i,word] of ['elif','elseif','else if'].entries()){
