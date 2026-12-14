@@ -5628,8 +5628,7 @@ impl<'a> FnCx<'a> {
             return Err(Diagnostic::new(e.pos, "E_SUSPEND",
                 "await and task { } are only valid in a susp/suspends callable, outside cleanup and critical scopes"));
         }
-        // The pre- and post-operand loan sets must both be clear at any
-        // pending boundary. ReadyInt is a separate local cooperative turn.
+        // Pending effects require both entry and post-operand lexical loan sets to be clear.
         let live_at_entry = !self.loans.is_empty();
         let checked: R<(TSuspend, Type)> = match &e.kind {
             ExprKind::Await(op) => match &op.kind {
@@ -5688,8 +5687,6 @@ impl<'a> FnCx<'a> {
             _ => unreachable!("caller checked the suspension form"),
         };
         let checked = checked?;
-        // Do not advertise a complete lexical ownership export when a
-        // pending continuation requires additional resume/cancel proof.
         if let Some(tr) = self.trace.as_mut() {
             tr.unavailable("pending suspension requires continuation ownership proof");
         }

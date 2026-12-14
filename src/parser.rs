@@ -735,6 +735,12 @@ impl Parser {
         let mut prog = Program::default();
         let mut decls = 0usize;
         while *self.peek() != Tok::Eof {
+            // The visibility pass enforces its own export-directive budget.
+            // Consume its non-lexable marker only at this file-root boundary.
+            if *self.peek() == Tok::CheckedFileExport {
+                self.advance();
+                continue;
+            }
             if decls >= MAX_FUNCS {
                 return Err(Diagnostic::new(
                     self.pos(),
@@ -743,12 +749,6 @@ impl Parser {
                 ));
             }
             decls += 1;
-            // Only the visibility pass can manufacture this marker. Consume it
-            // at the root declaration boundary, never in a class or callable.
-            if *self.peek() == Tok::CheckedFileExport {
-                self.advance();
-                continue;
-            }
             let public = self.is_word("pub");
             let at = usize::from(public);
             let start = self.pos();
@@ -1966,22 +1966,7 @@ impl Parser {
         let start = self.pos();
         self.eat_word("pub");
         let is_pure = self.eat_word("pure");
-        // Explicit negative suspension color, restricted to named fnc/routine
-        // headers in this pilot. Do not globally reserve these identifiers.
-        let positive = |w: Option<&str>| matches!(w, Some("susp" | "suspends"));
-        let negative = |w: Option<&str>| matches!(w, Some("nos" | "nosusp"));
-        let first = self.word_at(0);
-        let is_suspending = positive(first);
-        let explicit_negative = negative(first) &&
-            (matches!(self.word_at(1), Some("fnc" | "routine")) ||
-             positive(self.word_at(1)) || negative(self.word_at(1)));
-        if is_suspending || explicit_negative {
-            self.advance();
-            if positive(self.word_at(0)) || negative(self.word_at(0)) {
-                return Err(Diagnostic::new(self.pos(), "E_DUPLICATE_EFFECT",
-                    "suspension color must occur once; positive and negative markers cannot be combined"));
-            }
-        }
+        let is_suspending = self.eat_word("susp") || self.eat_word("suspends");
         if self.is_word("private") {
             return Err(unsupported(self.pos(), "'private' visibility"));
         }
@@ -2199,76 +2184,6 @@ impl Parser {
         Ok(params)
     }
 
-    /// Parse a factory pipeline input. A parenthesized argument list
-    /// supplies multiple factory arguments in source order; a single scalar
-    /// is one argument. Do not send the closure-producing stage through the
-    /// ordinary named-function-only pipeline parser.
-    fn parse_cleanup_pipeline_args(&mut self) -> R<Vec<Expr>> {
-        let mut grouped = None;
-        if *self.peek() == Tok::LParen {
-            let mut trial = self.clone();
-            if let Ok(args) = trial.parse_args() {
-                if trial.eat(&Tok::PipeGt) {
-                    *self = trial;
-                    grouped = Some(args);
-                }
-            }
-        }
-        self.enter()?;
-        let saved = self.cond;
-        self.cond = 0;
-        let result = (|| -> R<Vec<Expr>> {
-            let mut args = match grouped {
-                Some(args) => args,
-                None => {
-                    let argument = self.parse_logical_or()?;
-                    self.expect(Tok::PipeGt, "'|>' before the cleanup factory")?;
-                    vec![argument]
-                }
-            };
-            let mut links = 0;
-            // Only the final inline stage produces a registration callback.
-            // Preceding scalar named stages use ordinary forward-call lowering.
-            while *self.peek() != Tok::Pipe && !(*self.peek() == Tok::LParen && *self.peek_at(1) == Tok::Pipe) {
-                let pos = self.pos();
-                if args.len() != 1 {
-                    return Err(unsupported(pos, "multi-argument intermediate cleanup pipeline stages"));
-                }
-                if self.is_word("await") || self.is_word("defer") || self.is_word("recover") {
-                    return Err(unsupported(pos, "suspending or registration-valued intermediate cleanup stages"));
-                }
-                let stage = self.parse_postfix()?;
-                let (name, mut stage_args) = match stage.kind {
-                    ExprKind::Var(name) => (name, Vec::new()),
-                    ExprKind::Call(name, args) => (name, args),
-                    _ => return Err(unsupported(pos, "cleanup pipeline stages other than named function calls")),
-                };
-                if stage_args.len() >= MAX_PARAMS {
-                    return Err(Diagnostic::new(pos, "E_SOURCE_LIMIT", "pipeline exceeds the call argument limit"));
-                }
-                self.grow(1)?;
-                links += 1;
-                stage_args.insert(0, args.pop().expect("checked scalar pipeline input"));
-                args.push(Expr { kind: ExprKind::Call(name, stage_args), pos });
-                self.expect(Tok::PipeGt, "'|>' before the next stage or inline cleanup factory")?;
-            }
-            self.height -= links;
-            Ok(args)
-        })();
-        self.cond = saved;
-        self.leave();
-        result
-    }
-
-    fn parse_nullary_cleanup_body(&mut self) -> R<Vec<Stmt>> {
-        if !self.eat_word("_") {
-            self.expect(Tok::Pipe, "'_' or '||' for the zero-argument deferred cleanup")?;
-            self.expect(Tok::Pipe, "empty '||' for the deferred cleanup")?;
-        }
-        self.expect(Tok::Arrow, "'->' before the deferred cleanup body")?;
-        self.parse_block()
-    }
-
     /// A deferred cleanup can be a block, a zero-argument lambda, or a
     /// factory with explicit, single-evaluation captures.
     fn parse_defer(&mut self, pos: Pos) -> R<Stmt> {
@@ -2282,22 +2197,20 @@ impl Parser {
             self.expect(Tok::Pipe, "empty '||' lambda after 'defer'")?;
             self.expect(Tok::Arrow, "'->' after 'defer ||'")?;
             (Vec::new(), self.parse_block()?, Vec::new())
-        } else if *self.peek() == Tok::LParen && *self.peek_at(1) == Tok::Pipe {
-            self.advance();
+        } else if self.eat(&Tok::LParen) {
             let params = self.parse_cleanup_factory_params()?;
             self.expect(Tok::Arrow, "'->' after the defer factory parameters")?;
-            let body = self.parse_nullary_cleanup_body()?;
+            if !self.eat_word("_") {
+                self.expect(Tok::Pipe, "'_' or '||' for the zero-argument deferred cleanup")?;
+                self.expect(Tok::Pipe, "empty '||' for the deferred cleanup")?;
+            }
+            self.expect(Tok::Arrow, "'->' before the deferred cleanup body")?;
+            let body = self.parse_block()?;
             self.expect(Tok::RParen, "')' after the defer factory")?;
             let args = self.parse_args()?;
             (params, body, args)
         } else {
-            let args = self.parse_cleanup_pipeline_args()?;
-            let grouped = self.eat(&Tok::LParen);
-            let params = self.parse_cleanup_factory_params()?;
-            self.expect(Tok::Arrow, "'->' after the defer factory parameters")?;
-            let body = self.parse_nullary_cleanup_body()?;
-            if grouped { self.expect(Tok::RParen, "')' after the defer factory")?; }
-            (params, body, args)
+            return Err(self.expected("'{' or '_ ->' or '|| ->' or a defer factory"));
         };
         self.terminator()?;
         Ok(Stmt::Defer { params, body, args, pos })
@@ -2334,25 +2247,16 @@ impl Parser {
     /// \`recover (|T v| -> |err, cursor| -> { ... })(value);\`.
     fn parse_recover(&mut self, pos: Pos) -> R<Stmt> {
         self.advance();
-        let (params, err, cursor, body, args) = if *self.peek() == Tok::LParen && *self.peek_at(1) == Tok::Pipe {
-            self.advance();
+        let (params, err, cursor, body, args) = if self.eat(&Tok::LParen) {
             let params = self.parse_cleanup_factory_params()?;
             self.expect(Tok::Arrow, "'->' after the recovery factory parameters")?;
             let (err, cursor, body) = self.parse_recovery_handler(&params)?;
             self.expect(Tok::RParen, "')' to close the recovery factory")?;
             let args = self.parse_args()?;
             (params, err, cursor, body, args)
-        } else if *self.peek() == Tok::Pipe {
+        } else {
             let (err, cursor, body) = self.parse_recovery_handler(&[])?;
             (Vec::new(), err, cursor, body, Vec::new())
-        } else {
-            let args = self.parse_cleanup_pipeline_args()?;
-            let grouped = self.eat(&Tok::LParen);
-            let params = self.parse_cleanup_factory_params()?;
-            self.expect(Tok::Arrow, "'->' after the recovery factory parameters")?;
-            let (err, cursor, body) = self.parse_recovery_handler(&params)?;
-            if grouped { self.expect(Tok::RParen, "')' to close the recovery factory")?; }
-            (params, err, cursor, body, args)
         };
         self.terminator()?;
         Ok(Stmt::Recover { params, err, cursor, body, args, pos })
@@ -2653,11 +2557,6 @@ impl Parser {
         }
     }
 
-    fn at_cleanup_registration_stage(&self) -> bool {
-        *self.peek() == Tok::PipeGt && matches!(self.word_at(1), Some("defer" | "recover"))
-            && *self.peek_at(2) == Tok::Pipe
-    }
-
     fn parse_stmt(&mut self) -> R<Stmt> {
         let pos = self.pos();
         // The lexer retains single-character carets and questions for XOR
@@ -2673,19 +2572,6 @@ impl Parser {
             self.advance();
             if explicit { self.advance(); }
             return self.parse_conditional_return(pos, explicit);
-        }
-        // Declaration-only const sigil. Keep annotation and expression
-        // contexts unchanged; the existing checked Const AST owns semantics.
-        if *self.peek() == Tok::At && matches!(self.peek_at(1), Tok::Ident(_))
-            && *self.peek_at(2) == Tok::Assign
-        {
-            return self.parse_local_const_sigil(false);
-        }
-        if matches!(self.word_at(0), Some("int" | "bool" | "string" | "String"))
-            && *self.peek_at(1) == Tok::At && matches!(self.peek_at(2), Tok::Ident(_))
-            && *self.peek_at(3) == Tok::Assign
-        {
-            return self.parse_local_const_sigil(true);
         }
         if *self.peek() == Tok::At {
             return Err(unsupported(pos, "annotations"));
@@ -2996,28 +2882,7 @@ impl Parser {
                         });
                     }
                 }
-                let e = self.parse_expr_with_cleanup_boundary(true)?;
-                if self.at_cleanup_registration_stage() {
-                    self.advance(); // |>
-                    let defer = self.eat_word("defer");
-                    if !defer { self.expect_word("recover")?; }
-                    let params = self.parse_cleanup_factory_params()?;
-                    self.expect(Tok::Arrow, "'->' after the cleanup factory parameters")?;
-                    let args = vec![e];
-                    let stmt = if defer {
-                        let body = self.parse_nullary_cleanup_body()?;
-                        Stmt::Defer { params, body, args, pos }
-                    } else {
-                        let (err, cursor, body) = self.parse_recovery_handler(&params)?;
-                        Stmt::Recover { params, err, cursor, body, args, pos }
-                    };
-                    // Registration is terminal, not a value or a stage result.
-                    if matches!(self.peek(), Tok::PipeGt | Tok::PipeLt | Tok::Assign) {
-                        return Err(self.expected("end of cleanup registration"));
-                    }
-                    self.terminator()?;
-                    return Ok(stmt);
-                }
+                let e = self.parse_expr()?;
                 // Compound addition uses the existing checked binary addition.
                 // Restrict it to locals: field/index targets need once-only lvalue lowering.
                 if *self.peek() == Tok::PlusAssign {
@@ -3231,23 +3096,6 @@ impl Parser {
         Ok(ExprKind::StateRead(field))
     }
 
-    // First slice: the existing primitive type-first local profile and
-    // inferred local const. No module, field, parameter or annotation widening.
-    fn parse_local_const_sigil(&mut self, typed: bool) -> R<Stmt> {
-        let pos = self.pos();
-        let ty = if typed { Some(self.parse_type()?) } else { None };
-        self.expect(Tok::At, "'@' for a const declaration")?;
-        let (name, _) = self.ident("a variable name")?;
-        if self.state_method && name == "s" {
-            return Err(Diagnostic::new(pos, "E_STATE_BORROW",
-                "a local named s would shadow the critical lease binder"));
-        }
-        self.expect(Tok::Assign, "'=' after const declaration")?;
-        let init = self.parse_expr()?;
-        self.terminator()?;
-        Ok(Stmt::Bind { kind: BindKind::Const, name, ty, init, pos })
-    }
-
     /// grammar.ebnf `binding_decl`: `("val"|"const"|"let") (IDENT ":" type_ref | [type_ref] IDENT) "=" expression`.
     fn parse_binding(&mut self) -> R<Stmt> {
         let pos = self.pos();
@@ -3449,7 +3297,6 @@ impl Parser {
             ));
         }
         let mut arms = Vec::new();
-        let mut constrained_literals = std::collections::BTreeSet::new();
         loop {
             let done = if braced { *self.peek() == Tok::RBrace } else { self.is_word("end") };
             if done || *self.peek() == Tok::Eof {
@@ -3465,17 +3312,12 @@ impl Parser {
                 };
                 return Err(Diagnostic::new(self.pos(), "E_SYNTAX", msg));
             }
-            let (pattern, constraint) = if !over && self.eat_word("else") {
-                (Pattern::Wild, None)
+            let pattern = if !over && self.eat_word("else") {
+                Pattern::Wild
             } else {
-                self.parse_pattern_with_constraint(&mut constrained_literals)?
+                self.parse_pattern()?
             };
-            let guard = if self.eat_word("when") {
-                if constraint.is_some() {
-                    return Err(unsupported(self.pos(), "additional guard on constrained payload capture"));
-                }
-                Some(self.parse_expr()?)
-            } else { constraint };
+            let guard = if self.eat_word("when") { Some(self.parse_expr()?) } else { None };
             if *self.peek() == Tok::Assign && *self.peek_at(1) == Tok::Gt {
                 return Err(Diagnostic::new(
                     self.pos(),
@@ -3579,28 +3421,26 @@ impl Parser {
         let subject = self.parse_expr()?;
         self.expect_word("over")?;
         let mut arms = Vec::new();
-        let mut constrained_literals = std::collections::BTreeSet::new();
         while !self.is_word("end") {
             if *self.peek() == Tok::Eof {
                 return Err(Diagnostic::new(self.pos(), "E_EOF", "expected 'end' to close return match"));
             }
             self.grow(1)?;
             let apos = self.pos();
-            let (pattern, constraint) = if self.eat_word("default") {
-                (Pattern::Wild, None)
+            let pattern = if self.eat_word("default") {
+                Pattern::Wild
             } else {
                 self.expect_word("on")?;
-                self.parse_pattern_with_constraint(&mut constrained_literals)?
+                self.parse_pattern()?
             };
             // The guard sees a pattern binding only after that pattern
             // matches. A guarded catch-all does not prove exhaustiveness.
             // The existing match type checker enforces these properties.
             let guard = if self.eat_word("when") {
-                if constraint.is_some() {
-                    return Err(unsupported(self.pos(), "additional guard on constrained payload capture"));
-                }
                 Some(self.parse_expr()?)
-            } else { constraint };
+            } else {
+                None
+            };
             self.expect(Tok::Arrow, "'->' in a return match arm")?;
             let braced = *self.peek() == Tok::LBrace;
             let body = if braced {
@@ -3637,74 +3477,6 @@ impl Parser {
         }
         self.terminator()?;
         Ok(Stmt::Match { subject, arms, pos })
-    }
-
-    // A bounded scalar constrained capture is syntactic sugar for an
-    // immutable ADT binder with a pure typed equality guard. The existing
-    // checker checks the variant before reading payload, requires same-type
-    // equality, and treats a guard as conditional for exhaustiveness.
-    fn parse_pattern_with_constraint(
-        &mut self,
-        literals: &mut std::collections::BTreeSet<(String, i64)>,
-    ) -> R<(Pattern, Option<Expr>)> {
-        let pos = self.pos();
-        let variant = match self.word_at(0) {
-            Some("Some" | "Ok" | "Err") => self.word_at(0).unwrap().to_owned(),
-            _ => return Ok((self.parse_pattern()?, None)),
-        };
-        let dotted = *self.peek_at(1) == Tok::Dot && *self.peek_at(2) == Tok::LParen
-            && matches!(self.peek_at(3), Tok::Int(_) | Tok::Minus);
-        let keyword = self.word_at(1) == Some("of")
-            && matches!(self.peek_at(2), Tok::Int(_) | Tok::Minus);
-        if !dotted && !keyword {
-            return Ok((self.parse_pattern()?, None));
-        }
-        self.advance(); // variant
-        if dotted {
-            self.expect(Tok::Dot, "'.' before structural payload")?;
-            self.expect(Tok::LParen, "'(' after structural dot")?;
-        } else {
-            self.expect_word("of")?;
-        }
-        let at = self.pos();
-        let negative = self.eat(&Tok::Minus);
-        let Tok::Int(magnitude) = self.peek().clone() else {
-            return Err(self.expected("an integer literal payload constraint"));
-        };
-        let key = match (negative, magnitude) {
-            (true, None) => i64::MIN,
-            (false, None) => return Err(Diagnostic::new(at, "E_INTEGER_RANGE", "positive integer payload constraint exceeds int")),
-            (true, Some(n)) => -(n as i64),
-            (false, Some(n)) => n as i64,
-        };
-        self.advance();
-        let operand = Expr { kind: ExprKind::Int(magnitude), pos: at };
-        let operand = if negative {
-            Expr { kind: ExprKind::Unary(UnOp::Neg, Box::new(operand)), pos: at }
-        } else { operand };
-        if dotted {
-            self.expect(Tok::Arrow, "'->' after constrained payload")?;
-        } else {
-            self.expect_word("as")?;
-        }
-        // Integer equality forces a scalar int payload; explicit local
-        // const and ordinary immutable scalar capture have the same
-        // checked authority. Do not admit unqualified object const here.
-        if !self.eat(&Tok::At) { self.eat_word("const"); }
-        let (name, binder_pos) = self.ident("a constrained payload binding name")?;
-        if name == "_" {
-            return Err(Diagnostic::new(binder_pos, "E_SYNTAX", "capture requires a named binding"));
-        }
-        if dotted { self.expect(Tok::RParen, "')' after constrained payload")?; }
-        if !literals.insert((variant.clone(), key)) {
-            return Err(Diagnostic::new(pos, "E_MATCH", "duplicate constrained payload pattern"));
-        }
-        let left = Expr { kind: ExprKind::Var(name.clone()), pos: binder_pos };
-        let guard = Expr {
-            kind: ExprKind::Binary(BinOp::Eq, Box::new(left), Box::new(operand)),
-            pos: at,
-        };
-        Ok((Pattern::Adt(variant, Some(name)), Some(guard)))
     }
 
     /// Java Parser.parsePattern, restricted to the forms this compiler lowers.
@@ -3747,30 +3519,9 @@ impl Parser {
                 }
                 "Some" | "Ok" | "Err" => {
                     self.advance();
-                    // Binding-free variant identity tests never project payloads.
-                    if matches!(self.peek(), Tok::Arrow | Tok::LBrace) || self.word_at(0)==Some("when") {
-                        return Ok(Pattern::Adt(w, None));
-                    }
-                    // Preserve legacy explicit unary capture compatibility.
-                    let name = if self.eat(&Tok::Dot) {
-                        self.expect(Tok::LParen, "'(' after structural pattern dot")?;
-                        if self.eat_word("_") {
-                            self.expect(Tok::RParen, "')' after discarded payload")?;
-                            return Ok(Pattern::Adt(w, None));
-                        }
-                        self.expect(Tok::Arrow, "'->' for explicit payload capture")?;
-                        let (name, _) = self.ident("a payload binding name")?;
-                        self.expect(Tok::RParen, "')' after payload binding")?;
-                        name
-                    } else if self.eat_word("as") {
-                        let (name, _) = self.ident("a payload binding name")?;
-                        name
-                    } else {
-                        self.expect(Tok::LParen, "'(' after payload variant")?;
-                        let (name, _) = self.ident("a payload binding name")?;
-                        self.expect(Tok::RParen, "')' after payload binding")?;
-                        name
-                    };
+                    self.expect(Tok::LParen, "'(' after payload variant")?;
+                    let (name, _) = self.ident("a payload binding name")?;
+                    self.expect(Tok::RParen, "')' after payload binding")?;
                     Ok(Pattern::Adt(w, Some(name)))
                 },
                 "_" => {
@@ -3958,17 +3709,11 @@ impl Parser {
     }
 
     pub fn parse_expr(&mut self) -> R<Expr> {
-        self.parse_expr_with_cleanup_boundary(false)
-    }
-
-    // Only the outer expression-statement parser may stop before an
-    // input-first registration. Nested expressions retain normal grammar.
-    fn parse_expr_with_cleanup_boundary(&mut self, cleanup: bool) -> R<Expr> {
         self.enter()?;
         let saved = self.cond;
         self.cond = 0;
         let r = (|| -> R<Expr> {
-            let mut expr = self.parse_ternary_with_cleanup_boundary(cleanup)?;
+            let mut expr = self.parse_ternary()?;
             let mut links = 0u32;
             loop {
                 let pos = self.pos();
@@ -3996,10 +3741,6 @@ impl Parser {
     }
 
     fn parse_ternary(&mut self) -> R<Expr> {
-        self.parse_ternary_with_cleanup_boundary(false)
-    }
-
-    fn parse_ternary_with_cleanup_boundary(&mut self, cleanup: bool) -> R<Expr> {
         let mut c = self.parse_logical_or()?;
         // Functional pipeline: value |> f |> g(extra) lowers to g(f(value), extra).
         // Only ordinary named functions are admitted: no computed callees,
@@ -4007,7 +3748,6 @@ impl Parser {
         // order and leaves arity/type checking to the existing call checker.
         let mut links = 0;
         while *self.peek() == Tok::PipeGt {
-            if cleanup && self.at_cleanup_registration_stage() { break; }
             let pos = self.pos();
             self.advance();
             // Preserve the historical explicit ready-value pipeline spelling.
