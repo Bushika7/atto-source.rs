@@ -161,6 +161,7 @@ pub mod stdin_lease_host;
 pub mod stdin_byte_framer;
 mod static_stdio_display;
 pub mod hosted_dual_stdio_v1;
+pub mod hosted_stdin_match_v1;
 pub mod runtime_parking_effects;
 pub mod actor_scalar_signature;
 pub mod v2;
