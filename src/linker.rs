@@ -207,8 +207,10 @@ fn header(source: &str, file: &str) -> R<Header> {
     let raw = lexer::lex(source)?;
     let t = crate::namespace::normalize(&raw, Some(std::path::Path::new(file)))?;
     // Hidden function edges are compiler-owned, never source authority.
-    if raw.iter().any(|t| matches!(&t.tok, Tok::Ident(s) if s.starts_with("AttoFnImport"))) {
-        return Err(err(Pos::default(), "E_RESERVED", "compiler-owned function import binding in source"));
+    if let Some(token) = raw.iter().find(|t| matches!(&t.tok, Tok::Ident(s)
+        if s.strip_prefix("AttoFnImport").is_some_and(|suffix| !suffix.is_empty()
+            && suffix.bytes().all(|ch| ch.is_ascii_digit())))) {
+        return Err(err(token.pos, "E_RESERVED", "compiler-owned function import binding in source"));
     }
     let mut i = 0;
     let mut namespace = None;
