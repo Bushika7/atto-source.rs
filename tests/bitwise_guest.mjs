@@ -30,6 +30,7 @@ try {
   let i = 0;
   for (const [expression, expected] of [
     ...cases.map(([e, n]) => [`return ${e};`, n]),
+    ['^ 42;', 42n], ['^ (12 ^^ 10);', 6n],
     ...compounds.map(([e, n]) => [`let x: int = 12; ${e}; return x;`, n]),
   ]) {
     const src = join(tmp, `${i}.atto`);
