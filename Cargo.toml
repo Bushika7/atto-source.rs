@@ -526,3 +526,7 @@ path = "tests/conditional_effect_guest_trace.rs"
 [[test]]
 name = "direct_result_disposition"
 path = "tests/direct_result_disposition.rs"
+
+[[test]]
+name = "mut_bang_alias_v1"
+path = "tests/mut_bang_alias_v1.rs"
