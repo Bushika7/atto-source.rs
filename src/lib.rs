@@ -308,6 +308,29 @@ pub fn compile_host_backed_task_v1(source:&str)->Result<Vec<u8>,Diagnostic>{
     Ok(bytes)
 }
 
+/// Opt-in checked wake epoch ABI for a closed, bounded scalar root timer task.
+/// No actor, linked imports, host-backed memory, or specialized emission.
+pub fn compile_checked_task_wakes(source: &str) -> Result<Vec<u8>, Diagnostic> {
+    let deny = || Diagnostic::new(Pos::default(), "E_TASK_WAKE_PROFILE", "closed scalar root timer task required");
+    if source.len() > SOURCE_CAP || source.starts_with('\u{feff}') || source.contains('\0') { return Err(deny()); }
+    let expanded = library::expand(source)?;
+    if expanded != source { return Err(deny()); }
+    let mut typed = None;
+    let _ = compile_inner_mode(&expanded, None, false, false, Some(&mut typed))?;
+    let p = typed.ok_or_else(deny)?;
+    let bounds = task_turn_bound::from_checked(&p)?;
+    if !p.task_main || p.tasks.len() != 1 || !p.heap || p.strings || !p.data.is_empty()
+        || !p.globals.is_empty() || p.raise_tag || p.catch_depth || p.guest_eh
+        || !p.imports.is_empty() || !p.actors.is_empty() || !p.generators.is_empty()
+        || bounds.iter().any(|b| b.max_typed_node_visits > 1_000_000)
+        || p.tasks.iter().flat_map(|t| &t.steps).any(|s| matches!(s, check::TTaskStep::Suspend(op) if !matches!(op, check::TSuspend::Sleep(_)))) {
+        return Err(deny());
+    }
+    let bytes = wasm::emit_checked_task_wakes(&p);
+    if bytes.len() > wasm::MAX_OUTPUT { return Err(deny()); }
+    Ok(bytes)
+}
+
 /// Compile one `.atto` source file to a guest WebAssembly module.
 pub fn compile(source: &str) -> Result<Vec<u8>, Diagnostic> {
     let source = library::expand(source)?;
