@@ -6,6 +6,8 @@
 //! This is a subset compiler: every construct outside the admitted subset is
 //! rejected with a diagnostic and never produces an artifact. See README.md.
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod left_right_metadata;
 pub mod ast;
 pub mod nominal_enum_local_dispatch_v1;
 pub mod escape_new_site_seed;
