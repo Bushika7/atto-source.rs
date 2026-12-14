@@ -3140,6 +3140,15 @@ impl<'a> FnCx<'a> {
                     work.push(a);
                     work.push(b);
                 }
+                // The production parser lowers lazy || to c ? true : rhs.
+                // A false result implies both c and rhs were false. This
+                // implication also holds for an explicitly written ternary
+                // of the same shape, after the checker has typed it.
+                ExprKind::Ternary(c, yes, no)
+                    if matches!(&yes.kind, ExprKind::Bool(true)) => {
+                    work.push(c);
+                    work.push(no);
+                }
                 ExprKind::Binary(BinOp::Le, a, b)
                     if matches!(&b.kind, ExprKind::Int(Some(0))) => {
                     if let ExprKind::Var(name) = &a.kind {

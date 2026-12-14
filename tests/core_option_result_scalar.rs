@@ -252,7 +252,7 @@ fn conditional_return_does_not_bypass_static_division_admission() {
 
 
 #[test]
-fn immutable_positive_divisor_guard_executes_and_does_not_leak() {
+fn immutable_positive_divisor_guard_executes() {
     let source = r#"
         fnc extent(int origin, int period, int count): bool {
           if origin < 0 || period <= 0 || count < 0 then return false; fi
@@ -268,8 +268,14 @@ fn immutable_positive_divisor_guard_executes_and_does_not_leak() {
         }
     "#;
     execute_guest(&compile(source).expect("positive immutable divisor"), 42);
+}
+
+#[test]
+fn immutable_positive_divisor_guard_does_not_leak() {
     let denied = [
-        "fnc f(int mut d): int { if d <= 0 then return 0; fi d = 0; return 7 / d; } pub fnc main(): int { return f(1); }",
+        "fnc f(int mut d): int { if d <= 0 then return 0; fi return 7 / d; } pub fnc main(): int { return f(1); }",
+        "fnc f(int mut d): int { if d <= 0 then return 0; fi set d <- 0; return 7 / d; } pub fnc main(): int { return f(1); }",
+        "fnc f(int d, bool x): int { if x || false then return 0; fi return 7 / d; } pub fnc main(): int { return f(1,false); }",
         "fnc f(int d): int { return 7 / d; } pub fnc main(): int { return f(1); }",
         "fnc f(int d): int { if d < 0 then return 0; fi return 7 / d; } pub fnc main(): int { return f(1); }",
         "fnc f(int d, bool x): int { if d <= 0 && x then return 0; fi return 7 / d; } pub fnc main(): int { return f(1,true); }",
