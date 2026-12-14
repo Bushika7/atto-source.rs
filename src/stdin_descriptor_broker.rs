@@ -26,8 +26,10 @@ impl StdinDescriptorBroker {
     }
     pub fn claim(&mut self,kind:Kind)->Result<Lease,Error>{self.host.claim(kind)}
     pub fn request(&mut self,lease:Lease)->Result<Read,Error>{self.host.request(lease)}
+    pub fn reserve(&mut self,lease:Lease)->Result<(),Error>{self.host.reserve(lease)}
     pub fn poll(&mut self,lease:Lease)->Result<Read,Error>{self.host.poll(lease)}
     pub fn cancel(&mut self,lease:Lease)->bool{self.host.cancel(lease)}
+    pub fn cancel_pending(&mut self,lease:Lease)->bool{self.host.cancel_pending(lease)}
     pub fn ready(&self,lease:Lease)->bool{self.host.ready(lease)}
     pub fn retained_bytes(&self)->usize{self.end-self.pos}
     pub fn quiescent(&self)->bool{self.host.quiescent()&&self.chunk.is_none()}
@@ -197,6 +199,15 @@ impl StdinStreamContinuation {
         if self.wait.is_some(){return Err(Error::ReadBusy)}
         let lease=self.broker.claim(Kind::Stream)?;self.stream=Some(lease);Ok(lease)
     }
+    /// Select admission always returns a fresh operation, even if ready.
+    pub fn reserve_next(&mut self,lease:Lease)->Result<StreamOp,Error>{
+        if self.stream!=Some(lease){return Err(Error::StaleLease)}
+        if self.wait.is_some(){return Err(Error::ReadBusy)}
+        let op=StreamOp(NEXT_STREAM_OP.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)).map_err(|_|Error::IdentityExhausted)?);
+        self.broker.reserve(lease)?;
+        self.wait=Some(StreamWait{op,lease,retired:false,abandoned:false});
+        Ok(op)
+    }
     pub fn next(&mut self,lease:Lease)->Result<StreamNext,Error>{
         if self.stream!=Some(lease){return Err(Error::StaleLease)}
         if self.wait.is_some(){return Err(Error::ReadBusy)}
@@ -224,6 +235,12 @@ impl StdinStreamContinuation {
             Ok(Read::Pending)=>ResumeRead::Waiting,
             result=>{if !matches!(result,Ok(Read::Record(_))){self.stream=None}self.wait=None;ResumeRead::Ready(result)}
         }
+    }
+    /// Losing select arm: preserve stream authority and descriptor-owned input.
+    pub fn abandon(&mut self,op:StreamOp)->bool{
+        let Some(w)=self.wait.as_mut() else{return false};
+        if w.op!=op||w.abandoned||!self.broker.cancel_pending(w.lease){return false}
+        w.abandoned=true;if w.retired{self.wait=None}true
     }
     pub fn close(&mut self,lease:Lease)->bool{
         if self.stream!=Some(lease)||!self.broker.cancel(lease){return false}
