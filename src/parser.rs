@@ -1981,6 +1981,7 @@ impl Parser {
                 return Err(Diagnostic::new(self.pos(), "E_DUPLICATE_EFFECT",
                     "suspension color must occur once; positive and negative markers cannot be combined"));
             }
+        }
         if self.is_word("private") {
             return Err(unsupported(self.pos(), "'private' visibility"));
         }
