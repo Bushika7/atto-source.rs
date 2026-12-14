@@ -287,16 +287,8 @@ name = "routing_guest_baseline"
 path = "tests/routing_guest_baseline.rs"
 
 [[test]]
-name = "scoped_telemetry_guest"
-path = "tests/scoped_telemetry_guest.rs"
-
-[[test]]
 name = "scoped_using_timeout_gate"
 path = "tests/scoped_using_timeout_gate.rs"
-
-[[test]]
-name = "v2_scoped_resources"
-path = "tests/v2_scoped_resources.rs"
 
 [[test]]
 name = "sequence_v2_ellipsis_lexer"
@@ -415,6 +407,7 @@ path = "tests/task_turn_bound.rs"
 name = "portable_diagnostics_v1"
 path = "tests/portable_diagnostics_v1.rs"
 
+# Dependency lock deterministic installation and exhaustive graph oracle.
 [[test]]
 name = "dependency_lock"
 path = "tests/dependency_lock.rs"
@@ -423,7 +416,15 @@ path = "tests/dependency_lock.rs"
 name = "dependency_lock_graph_oracle"
 path = "tests/dependency_lock_graph_oracle.rs"
 
-# Actual host retirement and ledger parity regression targets.
+# Restore source-owned regression inventory lost during concurrent integration.
+[[test]]
+name = "scoped_telemetry_guest"
+path = "tests/scoped_telemetry_guest.rs"
+
+[[test]]
+name = "v2_scoped_resources"
+path = "tests/v2_scoped_resources.rs"
+
 [[test]]
 name = "physical_ledger_u64_boundaries_v1"
 path = "tests/physical_ledger_u64_boundaries_v1.rs"
@@ -445,6 +446,7 @@ name = "pool_physical_receipt_product_v1"
 path = "tests/pool_physical_receipt_product_v1.rs"
 
 # Existing checked division regressions omitted by explicit test inventory.
+
 [[test]]
 name = "dead_guard_division"
 path = "tests/dead_guard_division.rs"
@@ -458,6 +460,7 @@ name = "physical_retirement_observer_race_v1"
 path = "tests/physical_retirement_observer_race_v1.rs"
 
 # Existing terminal drain and receipt conservation regression.
+
 [[test]]
 name = "buffered_stdio_terminal_drain"
 path = "tests/buffered_stdio_terminal_drain.rs"
@@ -479,6 +482,7 @@ name = "const_import_link"
 path = "tests/const_import_link.rs"
 
 # Restore actual source-owned host and compiler safety regression targets.
+
 [[test]]
 name = "actor_arena_contract"
 path = "tests/actor_arena_contract.rs"
