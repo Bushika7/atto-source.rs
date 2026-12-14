@@ -2843,28 +2843,15 @@ impl Parser {
                 Err(unsupported(pos, "'do maybe' value matching"))
             }
             Some("do") if self.word_at(1) == Some("select") => {
-                self.advance();
-                self.advance();
-                if matches!(self.word_at(0), Some("first" | "fair" | "random")) {
-                    self.advance();
-                }
-                let braced = self.eat(&Tok::LBrace);
-                if !braced && !self.eat_word("over") {
-                    return Err(unsupported(pos, "'do select' outside default-only procedural form"));
-                }
-                if !self.eat_word("default") {
-                    return Err(unsupported(pos, "'do select' event arms"));
-                }
-                self.expect(Tok::Colon, "':' after default")?;
-                self.eat(&Tok::Arrow);
-                let body = self.parse_block()?;
-                if braced {
-                    self.expect(Tok::RBrace, "'}' after sole default arm")?;
-                } else {
-                    self.expect_word("end")?;
-                }
-                self.eat(&Tok::Semi);
-                Ok(Stmt::Block(body))
+                Err(unsupported(pos, "supervised detached 'do select' (legacy lexical block retired)"))
+            }
+            Some("do") if self.word_at(1) == Some("nb") && (self.word_at(2) == Some("select")
+                || (*self.peek_at(2) == Tok::Minus && self.word_at(3) == Some("select"))) => {
+                Err(Diagnostic::new(pos, "E_SELECT_RETIRED", "'do nb select' is retired; use 'do select'"))
+            }
+            Some("nb") if self.word_at(1) == Some("select")
+                || (*self.peek_at(1) == Tok::Minus && self.word_at(2) == Some("select")) => {
+                Err(Diagnostic::new(pos, "E_SELECT_RETIRED", "'nb select' is retired; use 'select' or 'await select'"))
             }
             Some("do") if matches!(self.word_at(1), Some("switch" | "nb")) => {
                 Err(unsupported(pos, &format!("'do {}'", self.word_at(1).unwrap())))
@@ -4800,6 +4787,11 @@ impl Parser {
                     }
                     self.advance();
                     ExprKind::Spawn(actor)
+                }
+                "nb" if self.word_at(1) == Some("select")
+                    || (*self.peek_at(1) == Tok::Minus && self.word_at(2) == Some("select")) => {
+                    return Err(Diagnostic::new(pos, "E_SELECT_RETIRED",
+                        "'nb select' is retired; use 'select' or 'await select'"))
                 }
                 "await" | "nb" | "super" | "match" | "maybe" | "select" | "readch" | "writech" | "obj" | "arr" | "typeof" => {
                     return Err(unsupported(pos, &format!("'{s}' expressions")))
