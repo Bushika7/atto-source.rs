@@ -259,6 +259,8 @@ pub struct Parser {
     /// Scope of an explicit generator function body.
     in_generator: bool,
     in_suspending: bool,
+    // Reserve the enclosing keyword conditional's closing fi.
+    active_keyword_if: u32,
     /// Only the outer Erlang-style callable sequence accepts commas as
     /// statement terminators. Nested C blocks keep their own grammar.
     erlang_body: bool,
@@ -397,6 +399,7 @@ impl Parser {
             array_types: Vec::new(),
             in_generator: false,
             in_suspending: false,
+            active_keyword_if: 0,
             erlang_body: false,
             state_method: false,
             state_binder: None,
@@ -1966,6 +1969,10 @@ impl Parser {
         self.eat_word("pub");
         let is_pure = self.eat_word("pure");
         let is_suspending = self.eat_word("susp") || self.eat_word("suspends");
+        if is_suspending && matches!(self.word_at(0), Some("susp" | "suspends")) {
+            return Err(Diagnostic::new(self.pos(), "E_DUPLICATE_EFFECT",
+                "duplicate suspension effect marker"));
+        }
         if self.is_word("private") {
             return Err(unsupported(self.pos(), "'private' visibility"));
         }
@@ -2474,7 +2481,7 @@ impl Parser {
                 if *self.peek() == Tok::Eof {
                     return Err(self.expected("'}'"));
                 }
-                out.push(self.parse_stmt()?);
+                self.parse_stmt_into(&mut out)?;
             }
             self.advance();
             Ok(out)
@@ -2503,12 +2510,21 @@ impl Parser {
                 if *self.peek() == Tok::RBrace {
                     return Err(self.expected(&format!("'{}'", stops.last().unwrap())));
                 }
-                out.push(self.parse_stmt()?);
+                self.parse_stmt_into(&mut out)?;
             }
             Ok(out)
         })();
         self.erlang_body = previous;
         self.leave();
+        parsed
+    }
+
+    fn parse_if_stmts_until(&mut self, stops: &[&str]) -> R<Vec<Stmt>> {
+        let prior = self.active_keyword_if;
+        self.active_keyword_if = prior.checked_add(1).ok_or_else(|| Diagnostic::new(
+            self.pos(), "E_NESTING", "keyword-delimited conditional nesting overflow"))?;
+        let parsed = self.parse_stmts_until(stops);
+        self.active_keyword_if = prior;
         parsed
     }
 
@@ -2554,6 +2570,56 @@ impl Parser {
         } else {
             Err(self.expected("';'"))
         }
+    }
+
+    /// A statement list is the lexical scope of an immutable result binder.
+    /// Lower only an explicit primitive name-first val initializer; keep
+    /// the state aliases scoped to the loop and publish the user binder
+    /// exactly once after a valued break. The compiler-only result slot is
+    /// initialized for the existing IR, but no source path reads that
+    /// initial value: the closed tail proof requires every normal exit to
+    /// write the slot before breaking.
+    fn parse_stmt_into(&mut self, out: &mut Vec<Stmt>) -> R<()> {
+        let typed_loop = self.is_word("val")
+            && matches!(self.peek_at(1), Tok::Ident(_))
+            && *self.peek_at(2) == Tok::Colon
+            && matches!(self.word_at(3), Some("int" | "bool" | "float" | "string" | "String"))
+            && *self.peek_at(4) == Tok::Assign
+            && self.word_at(5) == Some("loop")
+            && *self.peek_at(6) == Tok::LParen;
+        let inferred_loop = self.is_word("val")
+            && matches!(self.peek_at(1), Tok::Ident(_))
+            && *self.peek_at(2) == Tok::Assign
+            && self.word_at(3) == Some("loop")
+            && *self.peek_at(4) == Tok::LParen;
+        if !typed_loop && !inferred_loop {
+            out.push(self.parse_stmt()?);
+            return Ok(());
+        }
+        let pos = self.pos();
+        let slot = format!("\0recur_result_{}", self.i);
+        self.expect_word("val")?;
+        let (name, _) = self.ident("a value-loop result binding")?;
+        let mut result_ty = if typed_loop {
+            self.expect(Tok::Colon, "':' after result binding")?;
+            Some(self.parse_type()?)
+        } else { None };
+        self.expect(Tok::Assign, "'=' before value loop")?;
+        let lowered = self.parse_scalar_state_loop(pos, Some(&slot), inferred_loop, &mut result_ty)?;
+        let ty = result_ty.ok_or_else(|| unsupported(pos, "cannot infer scalar loop result"))?;
+        let init = match ty {
+            Type::Int => ExprKind::Int(Some(0)),
+            Type::Bool => ExprKind::Bool(false),
+            Type::Float => ExprKind::Float(0),
+            Type::Str => ExprKind::Str(String::new()),
+            _ => return Err(unsupported(pos, "value-loop result requires primitive type")),
+        };
+        out.push(Stmt::Bind { kind: BindKind::Let, name: slot.clone(), ty: Some(ty),
+            init: Expr { kind: init, pos }, pos });
+        out.push(lowered);
+        out.push(Stmt::Bind { kind: BindKind::Val, name, ty: Some(ty),
+            init: Expr { kind: ExprKind::Var(slot), pos }, pos });
+        Ok(())
     }
 
     fn parse_stmt(&mut self) -> R<Stmt> {
@@ -2659,6 +2725,9 @@ impl Parser {
             }
             Some("return") => {
                 self.advance();
+                if self.is_word("loop") && *self.peek_at(1) == Tok::LParen {
+                    return self.parse_scalar_state_loop(pos, None, false, &mut None);
+                }
                 if self.is_word("match") {
                     // Return-position match is a value. Generators cannot
                     // return values, including an exhaustive match.
@@ -3189,21 +3258,45 @@ impl Parser {
         let cond = self.parse_cond_head()?;
         let mut arms = Vec::new();
         let mut otherwise = None;
-        if *self.peek() == Tok::LBrace {
+        let braced = *self.peek() == Tok::LBrace;
+        if braced {
             arms.push((cond, self.parse_block()?));
             loop {
-                if self.eat_word("elif")
-                    || self.eat_word("elseif")
-                    || (self.is_word("else") && self.word_at(1) == Some("if") && {
-                        self.advance();
-                        self.advance();
-                        true
-                    })
+                // An outer keyword-delimited arm may follow a nested braced
+                // conditional. Parse the ambiguous head speculatively on an
+                // isolated parser snapshot, and commit only a braced arm.
+                let elif_head = matches!(self.word_at(0), Some("elif" | "elseif"))
+                    || (self.is_word("else") && self.word_at(1) == Some("if"));
+                if elif_head {
+                    if self.active_keyword_if != 0 {
+                        let mut trial = self.clone();
+                        if trial.eat_word("else") {
+                            trial.expect_word("if")?;
+                        } else {
+                            trial.advance();
+                        }
+                        trial.grow(1)?;
+                        let c = trial.parse_cond_head()?;
+                        if *trial.peek() != Tok::LBrace {
+                            // Leave the entire head for the outer keyword if.
+                            break;
+                        }
+                        *self = trial;
+                        arms.push((c, self.parse_block()?));
+                    } else {
+                        if self.eat_word("else") {
+                            self.expect_word("if")?;
+                        } else {
+                            self.advance();
+                        }
+                        self.grow(1)?;
+                        let c = self.parse_cond_head()?;
+                        arms.push((c, self.parse_block()?));
+                    }
+                } else if self.is_word("else")
+                    && (self.active_keyword_if == 0 || *self.peek_at(1) == Tok::LBrace)
+                    && self.eat_word("else")
                 {
-                    self.grow(1)?;
-                    let c = self.parse_cond_head()?;
-                    arms.push((c, self.parse_block()?));
-                } else if self.eat_word("else") {
                     otherwise = Some(self.parse_block()?);
                     break;
                 } else {
@@ -3216,7 +3309,7 @@ impl Parser {
                 return Err(self.expected("'then'"));
             }
             let stops = ["elif", "elseif", "else", "fi"];
-            arms.push((cond, self.parse_stmts_until(&stops)?));
+            arms.push((cond, self.parse_if_stmts_until(&stops)?));
             loop {
                 let is_elif = self.eat_word("elif")
                     || self.eat_word("elseif")
@@ -3232,16 +3325,18 @@ impl Parser {
                     if !(self.eat_word("then") || self.eat_word("do")) {
                         return Err(self.expected("'then'"));
                     }
-                    arms.push((c, self.parse_stmts_until(&stops)?));
+                    arms.push((c, self.parse_if_stmts_until(&stops)?));
                 } else if self.eat_word("else") {
-                    otherwise = Some(self.parse_stmts_until(&["fi"])?);
+                    otherwise = Some(self.parse_if_stmts_until(&["fi"])?);
                     break;
                 } else {
                     break;
                 }
             }
         }
-        if !self.eat_word("fi") {
+        // Braced imperative forms close with their braces. Retain the
+        // historical optional fi for migration; keyword forms still require it.
+        if !braced && !self.eat_word("fi") {
             return Err(Diagnostic::new(
                 self.pos(),
                 if *self.peek() == Tok::Eof { "E_EOF" } else { "E_FI" },
@@ -3252,6 +3347,9 @@ impl Parser {
                     describe(self.peek())
                 ),
             ));
+        }
+        if braced && self.active_keyword_if == 0 {
+            self.eat_word("fi");
         }
         // each elif arm nests one level deeper in the lowered if/else chain
         self.height -= arms.len() as u32 - 1;
@@ -3344,6 +3442,208 @@ impl Parser {
     /// once-only subject evaluation, exhaustive pattern checker, strict return
     /// typing, unreachable-arm detection and Wasm branches. It does not
     /// pretend that arbitrary expressions are value matches.
+    /// Restricted scalar state loop in return or explicitly typed binding
+    /// position. A valued break returns directly or assigns the private
+    /// result slot then exits the lexical loop. Arbitrary expression
+    /// contexts still require typed CFG lowering.
+    fn parse_scalar_state_loop(&mut self, pos: Pos, result_slot: Option<&str>, infer: bool, result_ty: &mut Option<Type>) -> R<Stmt> {
+        if self.in_generator || self.state_method || self.erlang_body || self.struct_value_bindings.is_some() {
+            return Err(unsupported(pos, "state loop in this callable profile"));
+        }
+        self.expect_word("loop")?;
+        self.expect(Tok::LParen, "'(' after loop")?;
+        let mut state: Vec<(String, Type)> = Vec::new();
+        let mut outer = Vec::new();
+        if *self.peek() == Tok::RParen {
+            return Err(Diagnostic::new(pos, "E_RECUR_ARITY", "state loop requires at least one binding"));
+        }
+        loop {
+            if !self.is_word("val") {
+                return Err(Diagnostic::new(self.pos(), "E_RECUR_BINDING", "state loop requires explicit val"));
+            }
+            let Stmt::Bind { name, ty, init, pos: at, .. } = self.parse_binding()? else {
+                unreachable!("parse_binding always returns a binding");
+            };
+            // Infer only from the same closed scalar grammar used for result
+            // hints. The normal checker still validates each initializer.
+            // Explicit annotations are never replaced by inferred types.
+            let ty = ty.or_else(|| Self::scalar_loop_result_hint(&init, &state))
+                .filter(|t| matches!(t, Type::Int | Type::Bool | Type::Float | Type::Str))
+                .ok_or_else(|| unsupported(at, "state loop requires an unambiguous primitive state type"))?;
+            if state.iter().any(|(n, _)| n == &name) {
+                return Err(Diagnostic::new(at, "E_DUPLICATE", "duplicate state binder"));
+            }
+            if state.len() >= MAX_PARAMS {
+                return Err(Diagnostic::new(at, "E_SOURCE_LIMIT", "too many state binders"));
+            }
+            if !Self::state_loop_scalar(&init, &state) {
+                return Err(unsupported(at, "state initializer outside closed scalar profile"));
+            }
+            // The source binding is visible to subsequent initializers.
+            outer.push(Stmt::Bind { kind: BindKind::Val, name: name.clone(), ty: Some(ty), init, pos: at });
+            let slot = format!("\0recur_state_{}", state.len());
+            outer.push(Stmt::Bind { kind: BindKind::Let, name: slot, ty: Some(ty),
+                init: Expr { kind: ExprKind::Var(name.clone()), pos: at }, pos: at });
+            state.push((name, ty));
+            if !self.eat(&Tok::Comma) { break; }
+        }
+        self.expect(Tok::RParen, "')' after state bindings")?;
+        let (mut body, terminal, _, has_break) = self.parse_state_loop_body(&state, result_slot, infer, result_ty)?;
+        if !terminal {
+            return Err(Diagnostic::new(pos, "E_RECUR_TAIL", "state loop body may not fall through"));
+        }
+        if !has_break {
+            return Err(Diagnostic::new(pos, "E_LOOP_VALUE", "state loop needs a valued break"));
+        }
+        let mut iteration = Vec::new();
+        for (i, (name, ty)) in state.iter().enumerate() {
+            iteration.push(Stmt::Bind { kind: BindKind::Val, name: name.clone(), ty: Some(*ty),
+                init: Expr { kind: ExprKind::Var(format!("\0recur_state_{i}")), pos }, pos });
+        }
+        iteration.append(&mut body);
+        outer.push(Stmt::Loop { body: iteration, pos });
+        self.terminator()?;
+        Ok(Stmt::Block(outer))
+    }
+
+    // No captures, member/actor accesses, calls, ownership operations or
+    // implicit propagation in the first state loop slice. Existing typed
+    // arithmetic validates the admitted expression tree and traps.
+    fn state_loop_scalar(e: &Expr, state: &[(String, Type)]) -> bool {
+        match &e.kind {
+            ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Float(_) | ExprKind::Str(_) => true,
+            ExprKind::Var(n) => state.iter().any(|(name, _)| name == n),
+            ExprKind::Unary(_, a) => Self::state_loop_scalar(a, state),
+            ExprKind::Binary(_, a, b) => Self::state_loop_scalar(a, state) && Self::state_loop_scalar(b, state),
+            ExprKind::Ternary(a, b, c) => Self::state_loop_scalar(a, state) && Self::state_loop_scalar(b, state) && Self::state_loop_scalar(c, state),
+            _ => false,
+        }
+    }
+
+    // A conservative hint only for the closed scalar grammar. Every
+    // expression is still independently typechecked by the ordinary checker;
+    // no evaluation or coercion is performed here. Ambiguous forms require
+    // an explicit annotation until the typed expression join exists.
+    fn scalar_loop_result_hint(e: &Expr, state: &[(String, Type)]) -> Option<Type> {
+        use BinOp::*;
+        match &e.kind {
+            ExprKind::Int(_) => Some(Type::Int),
+            ExprKind::Bool(_) => Some(Type::Bool),
+            ExprKind::Float(_) => Some(Type::Float),
+            ExprKind::Str(_) => Some(Type::Str),
+            ExprKind::Var(n) => state.iter().find(|(name, _)| name == n).map(|(_, ty)| *ty),
+            ExprKind::Unary(op, a) => {
+                let ty = Self::scalar_loop_result_hint(a, state)?;
+                match (op, ty) {
+                    (UnOp::Neg | UnOp::Plus, Type::Int | Type::Float) => Some(ty),
+                    (UnOp::Not, Type::Bool) | (UnOp::BitNot, Type::Int) => Some(ty),
+                    _ => None,
+                }
+            }
+            ExprKind::Binary(op, a, b) => {
+                let a = Self::scalar_loop_result_hint(a, state)?;
+                let b = Self::scalar_loop_result_hint(b, state)?;
+                match op {
+                    Add | Sub | Mul if a == b && matches!(a, Type::Int | Type::Float) => Some(a),
+                    Add if a == Type::Str && b == Type::Str => Some(Type::Str),
+                    Eq | Ne | Lt | Le | Gt | Ge if a == b => Some(Type::Bool),
+                    And | Or if a == Type::Bool && b == Type::Bool => Some(Type::Bool),
+                    BitAnd | BitOr | BitXor | Shl | LShr | AShr if a == Type::Int && b == Type::Int => Some(Type::Int),
+                    _ => None,
+                }
+            }
+            ExprKind::Ternary(cond, yes, no) => {
+                if Self::scalar_loop_result_hint(cond, state)? != Type::Bool { return None; }
+                let yes = Self::scalar_loop_result_hint(yes, state)?;
+                (Self::scalar_loop_result_hint(no, state)? == yes).then_some(yes)
+            }
+            _ => None,
+        }
+    }
+
+    /// (body, all paths exit, contains recur, contains valued break).
+    fn parse_state_loop_body(&mut self, state: &[(String, Type)], result_slot: Option<&str>, infer: bool, result_ty: &mut Option<Type>) -> R<(Vec<Stmt>, bool, bool, bool)> {
+        self.expect(Tok::LBrace, "'{' for state loop")?;
+        self.enter()?;
+        let result = (|| {
+            let mut body = Vec::new();
+            let (mut terminal, mut has_recur, mut has_break) = (false, false, false);
+            while *self.peek() != Tok::RBrace {
+                let at = self.pos();
+                if terminal || has_recur {
+                    return Err(Diagnostic::new(at, "E_RECUR_TAIL", "recur must be in tail position"));
+                }
+                if self.eat_word("break") {
+                    if matches!(self.peek(), Tok::Semi | Tok::RBrace | Tok::Eof) {
+                        return Err(Diagnostic::new(at, "E_RECUR_TAIL", "state loop requires a valued break"));
+                    }
+                    let value = self.parse_expr()?;
+                    if !Self::state_loop_scalar(&value, state) { return Err(unsupported(at, "state loop break outside closed scalar profile")); }
+                    self.terminator()?;
+                    if infer {
+                        let ty = Self::scalar_loop_result_hint(&value, state)
+                            .ok_or_else(|| unsupported(at, "inferred loop result needs an unambiguous scalar type"))?;
+                        if result_ty.is_some_and(|old| old != ty) {
+                            return Err(Diagnostic::new(at, "E_TYPE", "valued breaks have different result types"));
+                        }
+                        *result_ty = Some(ty);
+                    }
+                    if let Some(slot) = result_slot {
+                        body.push(Stmt::Assign { name: slot.to_owned(), value, pos: at });
+                        body.push(Stmt::Break(at));
+                    } else {
+                        body.push(Stmt::Return(Some(value), at));
+                    }
+                    terminal = true;
+                    has_break = true;
+                } else if self.eat_word("recur") {
+                    let args = self.parse_args()?;
+                    if args.len() != state.len() {
+                        return Err(Diagnostic::new(at, "E_RECUR_ARITY", "recur state arity mismatch"));
+                    }
+                    self.terminator()?;
+                    let mut staged = Vec::new();
+                    for (i, (arg, (_, ty))) in args.into_iter().zip(state).enumerate() {
+                        if !Self::state_loop_scalar(&arg, state) { return Err(unsupported(at, "recur operand outside closed scalar profile")); }
+                        staged.push(Stmt::Bind { kind: BindKind::Val, name: format!("\0recur_next_{i}"),
+                            ty: Some(*ty), init: arg, pos: at });
+                    }
+                    // All operands checked and evaluated before publishing
+                    // the next iteration's slots. No partially committed state.
+                    for i in 0..state.len() {
+                        staged.push(Stmt::Assign { name: format!("\0recur_state_{i}"),
+                            value: Expr { kind: ExprKind::Var(format!("\0recur_next_{i}")), pos: at }, pos: at });
+                    }
+                    staged.push(Stmt::Continue(at));
+                    body.push(Stmt::Block(staged));
+                    terminal = true;
+                    has_recur = true;
+                } else if self.eat_word("if") {
+                    let cond = self.parse_cond_head()?;
+                    if !Self::state_loop_scalar(&cond, state) { return Err(unsupported(at, "state loop predicate outside closed scalar profile")); }
+                    let (yes, yt, yr, yb) = self.parse_state_loop_body(state, result_slot, infer, result_ty)?;
+                    let (other, nt, nr, nb) = if self.eat_word("else") {
+                        let (no, t, r, b) = self.parse_state_loop_body(state, result_slot, infer, result_ty)?;
+                        (Some(no), t, r, b)
+                    } else { (None, false, false, false) };
+                    self.eat_word("fi");
+                    terminal = yt && nt;
+                    has_recur |= yr || nr;
+                    has_break |= yb || nb;
+                    body.push(Stmt::If { arms: vec![(cond, yes)], otherwise: other, pos: at });
+                } else if self.is_word("continue") {
+                    return Err(Diagnostic::new(at, "E_RECUR_TAIL", "state loop requires recur, not continue"));
+                } else {
+                    return Err(unsupported(at, "statement outside closed scalar state loop profile"));
+                }
+            }
+            self.advance();
+            Ok((body, terminal, has_recur, has_break))
+        })();
+        self.leave();
+        result
+    }
+
     fn parse_return_match(&mut self, pos: Pos) -> R<Stmt> {
         self.expect_word("match")?;
         let subject = self.parse_expr()?;
@@ -4087,13 +4387,13 @@ impl Parser {
             // Ownership is a prefix unary expression, like trap. Its operand
             // may be a name, postfix chain, or a grouped expression; the
             // canonical spelling never requires parentheses around a name.
-            Tok::Ident(s) if matches!(s.as_str(), "borrow" | "copy" | "take" | "share" | "freeze" | "weak" | "pin" | "drop")
+            Tok::Ident(s) if matches!(s.as_str(), "borrow" | "copy" | "take" | "move" | "share" | "freeze" | "weak" | "pin" | "drop")
                 && *self.peek_at(1) == Tok::Bang =>
             {
                 let action = match s.as_str() {
                     "borrow" => OwnershipOp::Borrow,
                     "copy" => OwnershipOp::Copy,
-                    "take" => OwnershipOp::Take,
+                    "take" | "move" => OwnershipOp::Take,
                     "share" => OwnershipOp::Share,
                     "freeze" => OwnershipOp::Freeze,
                     "weak" => OwnershipOp::Weak,
@@ -4103,6 +4403,11 @@ impl Parser {
                 };
                 self.advance(); // name
                 let first_bang = self.advance(); // !
+                if action == OwnershipOp::Take
+                    && (first_bang.pos.line != pos.line || first_bang.pos.col != pos.col + 4) {
+                    return Err(Diagnostic::new(pos, "E_BANG_KEYWORD_WHITESPACE",
+                        "transfer keyword and bang must be adjacent"));
+                }
                 // 'copy!!' is a single canonical operator only when the word
                 // and both bangs are adjacent. 'copy! !x' stays a shallow copy
                 // of the logical negation, never a deep copy.
@@ -4520,6 +4825,41 @@ impl Parser {
                 return Ok(Expr { kind: inner.kind, pos });
             }
             Tok::Ident(s) => match s.as_str() {
+                // A stateless, single-break value loop has no observable
+                // backedge or local bindings. Normalize only this exact
+                // braced form to its operand; ordinary checker/effect/loan
+                // handling remains authoritative. General CFG loops still
+                // require typed result-join lowering.
+                "loop" if *self.peek_at(1) == Tok::LBrace => {
+                    self.advance();
+                    self.advance();
+                    self.expect_word("break")?;
+                    if matches!(self.peek(), Tok::Semi | Tok::RBrace | Tok::Eof) {
+                        return Err(Diagnostic::new(self.pos(), "E_BREAK_VALUE",
+                            "value loop requires a break operand"));
+                    }
+                    let old = self.ascription_colon;
+                    self.ascription_colon = true;
+                    let operand = self.parse_expr();
+                    self.ascription_colon = old;
+                    let operand = operand?;
+                    self.terminator()?;
+                    self.expect(Tok::RBrace, "'}' after the single value break")?;
+                    // Restrict this early normalization to ordinary scalar
+                    // expression shapes. A bare variable, call or member
+                    // would be reinterpreted by name-based call/pipeline
+                    // parsing rather than remaining a computed value.
+                    if !matches!(&operand.kind,
+                        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) |
+                        ExprKind::Str(_) | ExprKind::Unary(..) | ExprKind::Binary(..) |
+                        ExprKind::Ternary(..) | ExprKind::Ascribe(..)) {
+                        return Err(unsupported(pos, "value-loop operand requires typed CFG lowering"));
+                    }
+                    if *self.peek() == Tok::LParen {
+                        return Err(unsupported(self.pos(), "calling a computed value loop"));
+                    }
+                    return Ok(Expr { kind: operand.kind, pos });
+                }
                 "borrow_mut" if *self.peek_at(1) == Tok::Bang => {
                     return Err(Diagnostic::new(pos, "E_SYNTAX", "use 'borrow! mut owner', not 'borrow_mut! owner'"));
                 }
