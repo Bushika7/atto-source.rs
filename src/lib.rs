@@ -155,6 +155,8 @@ pub mod protocol_unary_cfg_v1;
 pub mod buffered_stdio;
 /// Owner-lane stdio continuation adapter; not a guest transport.
 pub mod stdio_scheduler;
+/// Owner-lane stdin descriptor lease; not guest lowering.
+pub mod stdin_lease_host;
 mod static_stdio_display;
 pub mod hosted_dual_stdio_v1;
 pub mod runtime_parking_effects;
