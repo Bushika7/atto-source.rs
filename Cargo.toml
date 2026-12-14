@@ -457,3 +457,7 @@ path = "tests/buffered_stdio_terminal_drain.rs"
 [[test]]
 name = "incremental_build"
 path = "tests/incremental_build.rs"
+
+[[test]]
+name = "typed_scalar_frame_events"
+path = "tests/typed_scalar_frame_events.rs"
