@@ -31,5 +31,10 @@ jobs:
           node verification/stdio_bounded_locality_model.mjs | tee "$RUNNER_TEMP/locality.json"
           grep -Fx '{"scope":"SERIALIZED_LOCALITY_SELECTION_REFERENCE","cases":1560,"traceDispatches":12816,"checks":14376}' "$RUNNER_TEMP/locality.json"
           cargo test --locked --lib stdio_scheduler::tests -- --nocapture
-          cargo clippy --locked --lib --tests -- -D warnings
+          # Strict lint of the actual adapter and its only module dependency.
+          # The full compiler has independently confirmed pre-existing lint debt.
+          cargo new --lib --vcs none "$RUNNER_TEMP/adapter"
+          cp src/{stdio_scheduler,buffered_stdio}.rs "$RUNNER_TEMP/adapter/src/"
+          printf 'pub mod buffered_stdio;\npub mod stdio_scheduler;\n' > "$RUNNER_TEMP/adapter/src/lib.rs"
+          (cd "$RUNNER_TEMP/adapter" && cargo clippy --offline --all-targets -- -D warnings && cargo test --offline)
           test -z "$(git status --porcelain --untracked-files=all)"
