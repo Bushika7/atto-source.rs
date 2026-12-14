@@ -406,8 +406,13 @@ mod tests {
             assert!(s.retire_carrier(C, c));
             assert_eq!(s.dispatch().unwrap().outcome, expected);
             assert!(!s.drained());
-            s.finish_sink(sink, true).unwrap();
+            // Physical completion releases the exact active charge, but a
+            // successful sink callback must not overwrite a prior abort.
+            assert_eq!(s.finish_sink(sink, true),
+                if failed { Err(Error::SinkFailed) } else { Ok(()) });
+            assert_eq!(s.accounting().accepted_bytes, 0);
             assert_eq!(s.finish_sink(sink, true), Err(Error::Stale));
+            assert_eq!(s.accounting().accepted_bytes, 0);
             assert!(s.drained());
         }
     }
