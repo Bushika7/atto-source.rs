@@ -685,6 +685,18 @@ impl Parser {
             let public = self.is_word("pub");
             let at = usize::from(public);
             let start = self.pos();
+            // Canonical class visibility aliases the existing public-class AST.
+            if self.word_at(at) == Some("define")
+                && self.word_at(at + 1) == Some("pub")
+                && self.word_at(at + 2) == Some("class")
+            {
+                if public {
+                    return Err(Diagnostic::new(start, "E_SYNTAX", "duplicate public class visibility"));
+                }
+                self.i += 3;
+                prog.classes.push(self.parse_class(true)?);
+                continue;
+            }
             // Canonical 'define [pub] (persistent | durable) actor'.
             // Also retain legacy 'pub define ...' visibility placement.
             // Never downgrade a qualified actor to ordinary volatile state.
@@ -2490,7 +2502,9 @@ impl Parser {
             self.terminator()?;
             return Ok(Stmt::YieldFrom(source, pos));
         }
-        let word = self.word_at(0).map(str::to_owned);
+        let word = if *self.peek() == Tok::Caret && *self.peek_at(1) != Tok::Caret {
+            Some("return".to_owned())
+        } else { self.word_at(0).map(str::to_owned) };
         match word.as_deref() {
             Some("handle_state") if self.state_method && *self.peek_at(1) == Tok::LParen =>
                 self.parse_state_critical_stmt(),
@@ -2719,9 +2733,9 @@ impl Parser {
                     } else if *self.peek_at(1) == Tok::Pipe
                         && *self.peek_at(2) == Tok::Assign && self.joined_at(1) {
                         Some((BinOp::BitOr, 2))
-                    } else if *self.peek_at(1) == Tok::Caret
-                        && *self.peek_at(2) == Tok::Assign && self.joined_at(1) {
-                        Some((BinOp::BitXor, 2))
+                    } else if *self.peek_at(1) == Tok::Caret && *self.peek_at(2) == Tok::Caret
+                        && *self.peek_at(3) == Tok::Assign && self.joined_at(1) && self.joined_at(2) {
+                        Some((BinOp::BitXor, 3))
                     } else if self.triple_at(1, &Tok::Lt) && *self.peek_at(4) == Tok::Assign
                         && self.joined_at(3) {
                         Some((BinOp::Shl, 4))
@@ -3709,8 +3723,9 @@ impl Parser {
     fn parse_bitwise_xor(&mut self) -> R<Expr> {
         let mut left = self.parse_bitwise_and()?;
         let mut links = 0;
-        while *self.peek() == Tok::Caret {
+        while *self.peek() == Tok::Caret && *self.peek_at(1) == Tok::Caret && self.joined_at(0) {
             let pos = self.pos();
+            self.advance();
             self.advance();
             self.grow(1)?;
             links += 1;
