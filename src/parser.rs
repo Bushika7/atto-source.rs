@@ -2849,10 +2849,12 @@ impl Parser {
             Some("do") if self.word_at(1) == Some("select") => {
                 Err(unsupported(pos, "supervised detached 'do select' (legacy lexical block retired)"))
             }
-            Some("do") if self.word_at(1) == Some("nb") && self.word_at(2) == Some("select") => {
+            Some("do") if self.word_at(1) == Some("nb") && (self.word_at(2) == Some("select")
+                || (*self.peek_at(2) == Tok::Minus && self.word_at(3) == Some("select"))) => {
                 Err(Diagnostic::new(pos, "E_SELECT_RETIRED", "'do nb select' is retired; use 'do select'"))
             }
-            Some("nb") if self.word_at(1) == Some("select") => {
+            Some("nb") if self.word_at(1) == Some("select")
+                || (*self.peek_at(1) == Tok::Minus && self.word_at(2) == Some("select")) => {
                 Err(Diagnostic::new(pos, "E_SELECT_RETIRED", "'nb select' is retired; use 'select' or 'await select'"))
             }
             Some("do") if matches!(self.word_at(1), Some("switch" | "nb")) => {
@@ -4749,7 +4751,8 @@ impl Parser {
                     self.advance();
                     ExprKind::Spawn(actor)
                 }
-                "nb" if self.word_at(1) == Some("select") => {
+                "nb" if self.word_at(1) == Some("select")
+                    || (*self.peek_at(1) == Tok::Minus && self.word_at(2) == Some("select")) => {
                     return Err(Diagnostic::new(pos, "E_SELECT_RETIRED",
                         "'nb select' is retired; use 'select' or 'await select'"))
                 }
