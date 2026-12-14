@@ -45,3 +45,12 @@ fn shadowing_and_noncallables_do_not_fall_back_to_global_function() {
     assert!(compile(nominal).is_ok());
     assert!(compile(&nominal.replace("c.call(41)", "c.call 41")).is_err());
 }
+
+#[test]
+fn signed_named_function_arguments_use_ordinary_unary_rules() {
+    for (a,b) in [("-5","4"),("+4","2"),("4","-2")] {
+        let expected = compile(&body(&format!("return combine({a},{b});"))).unwrap();
+        assert_eq!(compile(&body(&format!("return combine.call {a},{b};"))).unwrap(), expected);
+        assert_eq!(compile(&body(&format!("return (combine.call {a},{b});"))).unwrap(), expected);
+    }
+}
