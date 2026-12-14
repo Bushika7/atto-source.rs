@@ -22,6 +22,7 @@ pub mod task_turn_bound;
 pub mod call_presence_v2;
 pub mod index_export;
 pub mod loan_binding_census;
+mod implicit_local_loan_profile;
 mod project_body_origin;
 pub mod incremental_declaration_id;
 pub mod channel_width;
@@ -150,7 +151,10 @@ pub mod actor_protocol_typestate;
 pub mod protocol_unary_plan_v1;
 pub mod protocol_unary_cfg_v1;
 pub mod buffered_stdio;
+/// Owner-lane stdio continuation adapter; not a guest transport.
+pub mod stdio_scheduler;
 mod static_stdio_display;
+pub mod hosted_dual_stdio_v1;
 pub mod runtime_parking_effects;
 pub mod actor_scalar_signature;
 pub mod v2;
@@ -331,6 +335,24 @@ pub fn compile_checked_task_wakes(source: &str) -> Result<Vec<u8>, Diagnostic> {
     Ok(bytes)
 }
 
+/// Opt-in closed readonly class-local loan profile. Actual checked Wasm,
+/// not a host evaluator. Ordinary compile/CLI behavior remains unchanged.
+pub fn compile_implicit_local_loans_v1(source: &str) -> Result<Vec<u8>, Diagnostic> {
+    if source.len() > SOURCE_CAP || source.contains('\0') || source.starts_with('\u{feff}') {
+        return Err(Diagnostic::new(Pos::default(), "E_LOCAL_LOAN_PROFILE", "invalid bounded source"));
+    }
+    let tokens = lexer::lex(source)?;
+    lexer::reject_unsafe_guest_tokens(&tokens)?;
+    let program = implicit_local_loan_profile::elaborate(tokens)?;
+    let typed = check::check(&program)?;
+    actor_stack_bound::verify(&typed)?;
+    let bytes = wasm::emit(&typed);
+    if bytes.len() > wasm::MAX_OUTPUT {
+        return Err(Diagnostic::new(Pos::default(), "E_OUTPUT_LIMIT", "generated module exceeds 1 MiB"));
+    }
+    Ok(bytes)
+}
+
 /// Compile one `.atto` source file to a guest WebAssembly module.
 pub fn compile(source: &str) -> Result<Vec<u8>, Diagnostic> {
     let source = library::expand(source)?;
@@ -404,6 +426,10 @@ where F: FnMut(&std::path::Path) -> std::io::Result<String> {
     // The closed scoped-resource profile is compiler-owned, not a file or
     // external package link. Use the same strict admission and lowering as
     // the browser entry; never fall back on an arbitrary linker error.
+    // Closed compiler-owned imports do not grant external loader authority.
+    if is_scoped_span_guest(&lexical)? {
+        return compile_with_path(source, logical_path);
+    }
     let mut checked_load = |path: &std::path::Path| -> std::io::Result<String> {
         let loaded = load(path)?;
         if lexer::lex(&loaded).ok().is_some_and(|t| allocation_guarantees::present(&t)) {
@@ -508,9 +534,100 @@ fn compile_inner_mode(source: &str, logical_path: Option<&std::path::Path>,
     compile_prelexed_mode(tokens, logical_path, javascript, coverage, capture, None)
 }
 
-// The historical scoped-resource emitter is not wired to this mainline.
-pub(crate) fn is_scoped_span_guest(_tokens: &[lexer::Token]) -> Result<bool, Diagnostic> {
-    Ok(false)
+/// Never use the recovered v2 backend as a fallback for arbitrary errors.
+/// Only a source explicitly requesting a suspending, imported using/timeout
+/// profile is eligible. All modern preflight and lowering gates still run.
+pub(crate) fn is_scoped_span_guest(tokens: &[lexer::Token]) -> Result<bool, Diagnostic> {
+    use lexer::Tok;
+    let word = |t: &lexer::Token, name: &str| matches!(&t.tok, Tok::Ident(s) if s == name);
+    let at = |i: usize, name: &str| tokens.get(i).is_some_and(|t| word(t,name));
+    let ident = |i: usize| match tokens.get(i).map(|t| &t.tok) {
+        Some(Tok::Ident(s)) => Some(s.as_str()), _ => None,
+    };
+    let has_main = tokens.windows(4).any(|w|
+        word(&w[0], "pub") && word(&w[1], "suspends")
+        && word(&w[2], "fnc") && word(&w[3], "main"));
+    let has_package = tokens.windows(2).any(|w| word(&w[0], "from") && word(&w[1], "pkg"));
+    let has_timeout = tokens.windows(2).any(|w| word(&w[0], "with") && word(&w[1], "timeout"));
+    const BANNED: &[&str] = &[
+        "task", "spawn", "actor", "supervisor", "channel", "rx", "Observable",
+        "Future", "AsyncGenerator", "ActorRef", "define", "declare", "class",
+        "struct", "interface", "trait", "module", "namespace", "new", "yield",
+        "try", "catch", "throw", "raise", "panic", "trap", "defer", "recover",
+        "select", "readch", "writech", "nb", "cb", "critical", "pipe",
+        "export", "external", "internal", "protected",
+    ];
+
+    if !has_main || !has_package || !has_timeout || !at(0,"import")
+        || !tokens.iter().any(|t| word(t,"using"))
+        || !tokens.iter().any(|t| word(t,"await"))
+        || tokens.iter().filter(|t| word(t,"fnc")).count()!=1
+        || tokens.iter().any(|t| matches!(&t.tok,Tok::Ident(s) if BANNED.contains(&s.as_str())))
+    { return Ok(false); }
+    // Closed, compiler-owned imports only. Validate the entire leading
+    // header before allowing either the library expander or the v2 emitter
+    // to select this lane. Optional simple aliases cannot grant any extra
+    // runtime export, namespace, filesystem or external-package authority.
+    let mut i=0usize;
+    let mut kinds=0u8;
+    let mut bindings=["span","sleep"];
+    let mut names=std::collections::BTreeSet::new();
+    for _ in 0..2 {
+        if !at(i,"import"){return Ok(false);}
+        let pos=tokens[i].pos;
+        i+=1;
+        let mut selectors=Vec::new();
+        loop {
+            let Some(export)=ident(i) else{return Ok(false);};
+            i+=1;
+            let local=if at(i,"as"){
+                i+=1;
+                let Some(alias)=ident(i) else{return Ok(false);};
+                i+=1;
+                if parser::is_reserved(alias)||alias.starts_with("__"){
+                    return Err(Diagnostic::new(pos,"E_RESERVED","invalid scoped import alias"));
+                }
+                alias
+            }else{export};
+            if matches!(local,"stdio"|"time"|"telemetry"|"timeout"|"main")||!names.insert(local){
+                return Err(Diagnostic::new(pos,"E_DUPLICATE","conflicting scoped import binding"));
+            }
+            selectors.push((export,local));
+            if selectors.len()>2{return Ok(false);}
+            if !matches!(tokens.get(i).map(|t|&t.tok),Some(Tok::Comma)){break;}
+            i+=1;
+        }
+        if !at(i,"from")||!at(i+1,"pkg"){return Ok(false);}
+        let Some(Tok::Str(package))=tokens.get(i+2).map(|t|&t.tok) else{return Ok(false);};
+        if !matches!(tokens.get(i+3).map(|t|&t.tok),Some(Tok::Semi)){return Ok(false);}
+        i+=4;
+        for (export,local) in &selectors{
+            let kind=match (*export,package.as_str()){
+                ("span","core.telemetry")=>1,
+                ("sleep","std.time")=>2,
+                _=>return Err(Diagnostic::new(pos,"E_MODULE","unknown closed scoped resource export")),
+            };
+            if kinds&kind!=0{return Err(Diagnostic::new(pos,"E_DUPLICATE","duplicate scoped resource export"));}
+            kinds|=kind;
+            bindings[if kind==1{0}else{1}]=local;
+        }
+        // Do not admit grouped or wildcard selectors to execution.
+        if selectors.len()!=1{return Ok(false);}
+    }
+    let Some(body)=tokens.get(i..) else{return Ok(false);};
+    // The closed lane admits an alias only when the corresponding resource
+    // call is explicitly made through that alias, never via a bare original
+    // name resolved by a legacy fallback. Unused aliases are outside this lane.
+    for (index, (original,site)) in [("span","using"),("sleep","await")].into_iter().enumerate(){
+        let local=bindings[index];
+        if local!=original{
+            let uses_alias=body.windows(3).any(|w|word(&w[0],site)&&word(&w[1],local)&&w[2].tok==Tok::LParen);
+            let uses_old=body.windows(2).any(|w|word(&w[0],original)&&w[1].tok==Tok::LParen);
+            if !uses_alias||uses_old{return Err(Diagnostic::new(tokens[0].pos,"E_UNBOUND","scoped import alias must be used at its resource call"));}
+        }
+    }
+    Ok(kinds==3 && at(i,"pub")&&at(i+1,"suspends")&&at(i+2,"fnc")&&at(i+3,"main")
+        && !body.iter().any(|t|word(t,"import")||word(t,"use")))
 }
 
 type ReturnOrigin<'a> = (&'a project_body_origin::Bodies, &'a mut Option<(String, Pos, bool)>);
@@ -721,6 +838,18 @@ fn compile_prelexed_mode(mut tokens: Vec<lexer::Token>, logical_path: Option<&st
         return Err(Diagnostic::new(io.pos, "E_UNSUPPORTED",
             "I/O direction shorthand recognized, but this capability is not supported by the browser compiler; only standalone stdio.out writes are executable"));
     }
+    // Restore the bounded, authenticated scoped coroutine lane after current
+    // safety and lowering checks; never use it as a fallback for errors.
+    if is_scoped_span_guest(&toks)? {
+        if javascript || coverage || capture.is_some() || return_origin.is_some() {
+            return Err(projection_unsupported());
+        }
+        let bytes = v2::compile(toks)?;
+        if bytes.len() > wasm::MAX_OUTPUT {
+            return Err(Diagnostic::new(Pos { line: 1, col: 1 }, "E_OUTPUT_LIMIT", "generated module exceeds 1 MiB"));
+        }
+        return Ok(bytes);
+    }
     // Detect target declarations at any file-scope position, not only at
     // source byte zero. Ignore comments/strings (the lexer already tokenizes
     // them) and ignore nested brace bodies so a string or local expression
@@ -733,7 +862,12 @@ fn compile_prelexed_mode(mut tokens: Vec<lexer::Token>, logical_path: Option<&st
             lexer::Tok::RBrace => braces = braces.saturating_sub(1),
             lexer::Tok::Ident(word) if braces == 0 => {
                 let next = toks.get(i + 1).map(|token| &token.tok);
-                if word == "declare" || word == "mtd" ||
+                // Inline mtd receive occurs at brace depth zero in an
+                // end-delimited actor, but is not an attached receiver.
+                // The production actor member parser authenticates its owner.
+                let attached_mtd = word == "mtd" && !matches!(next,
+                    Some(lexer::Tok::Ident(name)) if name == "receive");
+                if word == "declare" || attached_mtd ||
                     (word == "use" && matches!(next,
                         Some(lexer::Tok::Ident(name)) if name == "namespace")) {
                     target = true;

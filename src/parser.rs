@@ -265,6 +265,7 @@ pub struct Parser {
     state_method: bool,
     state_binder: Option<String>,
     struct_value_bindings: Option<Vec<Pos>>,
+    implicit_local_loan_profile: bool,
 }
 
 struct TypeFirstField {
@@ -345,7 +346,8 @@ fn lazy_guard_predicate(expr: Expr) -> Expr {
 fn guard_failure_exits(stmts: &[Stmt]) -> bool {
     match stmts.last() {
         Some(Stmt::Return(..)) => true,
-        Some(Stmt::Block(inner)) => guard_failure_exits(inner),
+        Some(Stmt::Block(inner) | Stmt::UsingTelemetry { body: inner, .. }) =>
+            guard_failure_exits(inner),
         Some(Stmt::If { arms, otherwise: Some(other), .. }) =>
             !arms.is_empty()
                 && arms.iter().all(|(_, branch)| guard_failure_exits(branch))
@@ -399,7 +401,14 @@ impl Parser {
             state_method: false,
             state_binder: None,
             struct_value_bindings: None,
+            implicit_local_loan_profile: false,
         }
+    }
+
+    pub(crate) fn for_implicit_local_loan_profile(toks: Vec<Token>) -> Self {
+        let mut parser = Self::new(toks);
+        parser.implicit_local_loan_profile = true;
+        parser
     }
 
     fn peek(&self) -> &Tok {
@@ -733,6 +742,12 @@ impl Parser {
                 ));
             }
             decls += 1;
+            // Only the visibility pass can manufacture this marker. Consume it
+            // at the root declaration boundary, never in a class or callable.
+            if *self.peek() == Tok::CheckedFileExport {
+                self.advance();
+                continue;
+            }
             let public = self.is_word("pub");
             let at = usize::from(public);
             let start = self.pos();
@@ -1387,6 +1402,12 @@ impl Parser {
                 FieldVisibility::Private
             } else { FieldVisibility::Private };
             let public = visibility == FieldVisibility::Public;
+            // Inline actor mtd receive is the same sealed ingress as bare
+            // receive. Keep the visibility and duplicate checks below; never
+            // parse it as an ordinary callable method or strip a general mtd.
+            if actor && self.is_word("mtd") && self.word_at(1) == Some("receive") {
+                self.advance();
+            }
             let word = self.word_at(0).map(str::to_owned);
             if visibility == FieldVisibility::Package
                 && (matches!(word.as_deref(), Some("static" | "constructor" | "fnc" | "method" | "receive"))
@@ -1859,6 +1880,7 @@ impl Parser {
                     out.push((ty, *pos));
                 }
                 Stmt::Block(body) | Stmt::StateWrite { body, .. } |
+                Stmt::UsingTelemetry { body, .. } |
                 Stmt::Loop { body, .. } | Stmt::While { body, .. } |
                 Stmt::ForIn { body, .. } => {
                     for stmt in body { collect(stmt, params, out)?; }
@@ -2557,8 +2579,39 @@ impl Parser {
             Some("return".to_owned())
         } else { self.word_at(0).map(str::to_owned) };
         match word.as_deref() {
+            Some("using") if self.word_at(1) == Some("telemetry")
+                && self.peek_at(2) == &Tok::Dot && self.word_at(3) == Some("span") =>
+                self.parse_telemetry_scope(pos),
             Some("handle_state") if self.state_method && *self.peek_at(1) == Tok::LParen =>
                 self.parse_state_critical_stmt(),
+            // Narrow contextual literal scalar update. Do not consume calls
+            // named set or introduce implicit object ownership transfer.
+            Some("set") if self.implicit_local_loan_profile
+                && matches!(self.peek_at(1), Tok::Ident(_))
+                && *self.peek_at(2) == Tok::Assign => {
+                self.advance();
+                let (name, _) = self.ident("a scalar local name")?;
+                self.expect(Tok::Assign, "'='")?;
+                let value = self.parse_expr()?;
+                self.terminator()?;
+                // The closed profile must validate scalar-only assignments
+                // before ordinary type checking and emission.
+                Ok(Stmt::Assign { name, value, pos })
+            }
+            Some("set") if matches!(self.peek_at(1), Tok::Ident(_))
+                && *self.peek_at(2) == Tok::LeftArrow => {
+                self.advance();
+                let (name, _) = self.ident("a local variable name")?;
+                self.expect(Tok::LeftArrow, "'<-'")?;
+                let value = self.parse_expr()?;
+                if !matches!(&value.kind, ExprKind::Int(Some(_))) {
+                    return Err(Diagnostic::new(pos, "E_UNSUPPORTED",
+                        "explicit set arrow currently requires an intrinsic int literal"));
+                }
+                self.terminator()?;
+                // Existing checker owns mutability, exact type and scope.
+                Ok(Stmt::Assign { name, value, pos })
+            }
             Some("val" | "const" | "let") => {
                 let s = self.parse_binding()?;
                 self.terminator()?;
@@ -2918,6 +2971,33 @@ impl Parser {
         }
         Err(Diagnostic::new(suffix_pos, "E_SYNTAX",
             "expected a contiguous critical-read or critical-write state mode"))
+    }
+
+    // Restore only the existing compiler-owned synchronous telemetry scope.
+    // Other using expressions continue through the unsupported-statement gate.
+    fn parse_telemetry_scope(&mut self, pos: Pos) -> R<Stmt> {
+        for _ in 0..4 { self.advance(); }
+        self.expect(Tok::LParen, "'('")?;
+        let Tok::Str(operation) = self.peek().clone() else {
+            return Err(Diagnostic::new(self.pos(), "E_TELEMETRY_NAME",
+                "telemetry.span requires a literal operation name"));
+        };
+        if operation.is_empty() || operation.len() > 256 ||
+            operation.chars().any(char::is_control)
+        {
+            return Err(Diagnostic::new(self.pos(), "E_TELEMETRY_NAME",
+                "telemetry.span requires 1..256 UTF-8 bytes without control characters"));
+        }
+        self.advance();
+        self.expect(Tok::RParen, "')'")?;
+        self.expect_word("as")?;
+        let (alias, alias_pos) = self.ident("a span alias")?;
+        if alias == "_" {
+            return Err(Diagnostic::new(alias_pos, "E_TELEMETRY_ALIAS",
+                "telemetry.span requires a named alias"));
+        }
+        let body = self.parse_block()?;
+        Ok(Stmt::UsingTelemetry { operation, alias, body, pos })
     }
 
     /// A lexical, non-suspending state loan. Syntactic admission is deliberately
