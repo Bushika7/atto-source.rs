@@ -149,3 +149,22 @@ fn implicit_local_profile_keeps_legacy_and_rejects_scope_escape() {
     let returned=format!("{class}fnc bad(): Cell {{ const Cell v = new Cell(); const Cell y = v; return v; }} pub fnc main(): int {{ return 0; }}");
     assert!(atto_compiler::compile_implicit_local_loans_v1(&returned).is_err());
 }
+
+#[test]
+fn implicit_local_profile_scoped_scalar_update_and_lexical_fences() {
+    let class = "define class Cell as pub let int number = 21; end\n";
+    let make = |body:&str| format!("{class}pub fnc main(): int {{ {body} }}");
+    let good=make("const Cell v = new Cell(); let int n = 0; block { const Cell y = v; set n = y.number; } const Cell w = take! v; return n+w.number;");
+    assert!(atto_compiler::compile_implicit_local_loans_v1(&good).unwrap().starts_with(b"\0asm"));
+    for (body,code) in [
+        ("const Cell v = new Cell(); const Cell y = v; const Cell w = take! v; return w.number;", "E_BORROW"),
+        ("const Cell v = new Cell(); const Cell y = v; const Cell w = take! y; return w.number;", "E_BORROW"),
+        ("const Cell v = new Cell(); const Cell y = v; y.number = 42; return y.number;", "E_BORROW"),
+        ("const Cell v = new Cell(); const Cell y = v; const z = y; const Cell w = take! v; return w.number;", "E_BORROW"),
+        ("let Cell v = new Cell(); const Cell y = v; set v = 42; return y.number;", "E_LOCAL_LOAN_PROFILE"),
+        ("const Cell v = new Cell(); const Cell w = take! v; const Cell y = v; return y.number;", "E_MOVED"),
+    ] {
+        let err=atto_compiler::compile_implicit_local_loans_v1(&make(body)).unwrap_err();
+        assert_eq!(err.code,code,"{body}: {err:?}");
+    }
+}

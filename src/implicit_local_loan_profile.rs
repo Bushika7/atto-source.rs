@@ -40,7 +40,7 @@ pub(crate) fn elaborate(tokens: Vec<Token>) -> R<Program> {
     }
     // No imports, target declarations, alternate lowerers or source globals
     // can enter this standalone parsed, checked, bounded profile.
-    let mut program = crate::parser::Parser::new(tokens).parse_program()?;
+    let mut program = crate::parser::Parser::for_implicit_local_loan_profile(tokens).parse_program()?;
     if !program.actors.is_empty() || !program.enums.is_empty()
         || program.actor_interface.is_some() || !program.array_types.is_empty() {
         return Err(deny(Pos::default(), "ordinary closed class/scalar program required"));

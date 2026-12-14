@@ -265,6 +265,7 @@ pub struct Parser {
     state_method: bool,
     state_binder: Option<String>,
     struct_value_bindings: Option<Vec<Pos>>,
+    implicit_local_loan_profile: bool,
 }
 
 struct TypeFirstField {
@@ -400,7 +401,14 @@ impl Parser {
             state_method: false,
             state_binder: None,
             struct_value_bindings: None,
+            implicit_local_loan_profile: false,
         }
+    }
+
+    pub(crate) fn for_implicit_local_loan_profile(toks: Vec<Token>) -> Self {
+        let mut parser = Self::new(toks);
+        parser.implicit_local_loan_profile = true;
+        parser
     }
 
     fn peek(&self) -> &Tok {
@@ -2578,6 +2586,18 @@ impl Parser {
                 self.parse_state_critical_stmt(),
             // Narrow contextual literal scalar update. Do not consume calls
             // named set or introduce implicit object ownership transfer.
+            Some("set") if self.implicit_local_loan_profile
+                && matches!(self.peek_at(1), Tok::Ident(_))
+                && *self.peek_at(2) == Tok::Assign => {
+                self.advance();
+                let (name, _) = self.ident("a scalar local name")?;
+                self.expect(Tok::Assign, "'='")?;
+                let value = self.parse_expr()?;
+                self.terminator()?;
+                // The closed profile must validate scalar-only assignments
+                // before ordinary type checking and emission.
+                Ok(Stmt::Assign { name, value, pos })
+            }
             Some("set") if matches!(self.peek_at(1), Tok::Ident(_))
                 && *self.peek_at(2) == Tok::LeftArrow => {
                 self.advance();
