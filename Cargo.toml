@@ -493,3 +493,19 @@ path = "tests/borrow_pending_suspension.rs"
 [[test]]
 name = "borrow_export_l3"
 path = "tests/borrow_export_l3.rs"
+
+[[test]]
+name = "local_binding_permission_compat"
+path = "tests/local_binding_permission_compat.rs"
+
+[[test]]
+name = "select_default_admission"
+path = "tests/select_default_admission.rs"
+
+[[test]]
+name = "electrical_dimensions_guest"
+path = "tests/electrical_dimensions_guest.rs"
+
+[[test]]
+name = "nos_color_pilot"
+path = "tests/nos_color_pilot.rs"
