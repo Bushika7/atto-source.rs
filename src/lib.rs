@@ -497,11 +497,27 @@ fn compile_prelexed(tokens: Vec<lexer::Token>, logical_path: Option<&std::path::
     compile_prelexed_mode(tokens, logical_path, false, false, None, None)
 }
 
-fn compile_prelexed_mode(tokens: Vec<lexer::Token>, logical_path: Option<&std::path::Path>,
+fn compile_prelexed_mode(mut tokens: Vec<lexer::Token>, logical_path: Option<&std::path::Path>,
     javascript: bool, coverage: bool, capture: Option<&mut Option<check::TProgram>>,
     return_origin: Option<ReturnOrigin<'_>>) -> Result<Vec<u8>, Diagnostic> {
     if javascript && coverage { return Err(projection_unsupported()); }
     lexer::reject_unsafe_guest_tokens(&tokens)?;
+    // Preserve the existing preflight/lowering grammar for public classes.
+    // Do not normalize actor/enum declarations or duplicate visibility.
+    let is_word = |token: &lexer::Token, word: &str| {
+        matches!(&token.tok, lexer::Tok::Ident(value) if value == word)
+    };
+    for i in 0..tokens.len().saturating_sub(2) {
+        if is_word(&tokens[i], "define") && is_word(&tokens[i + 1], "pub")
+            && is_word(&tokens[i + 2], "class")
+        {
+            if i > 0 && is_word(&tokens[i - 1], "pub") {
+                return Err(Diagnostic::new(tokens[i].pos, "E_SYNTAX", "duplicate public class visibility"));
+            }
+            tokens[i].tok = lexer::Tok::Ident("pub".into());
+            tokens[i + 1].tok = lexer::Tok::Ident("define".into());
+        }
+    }
     // Restore the existing closed scalar specialization without publishing a
     // receipt for a specialized or project-origin program.
     if contextual_specialization::present(&tokens) {
