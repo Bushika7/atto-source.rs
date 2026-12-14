@@ -26,6 +26,7 @@ jobs:
           cargo +1.85.1 rustc --locked --release --lib --target wasm32-unknown-unknown -- -C link-arg=--max-memory=67108864
           artifact=target/wasm32-unknown-unknown/release/atto_compiler.wasm
           node tests/restored-browser-esm-abi.mjs "$artifact"
+          ATTO_COMPILER_WASM="$artifact" node --test tests/browser/checked-scalar-esm.test.mjs
           sha256sum "$artifact"
           wc -c "$artifact"
           git diff --exit-code
