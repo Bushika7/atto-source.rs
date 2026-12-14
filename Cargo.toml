@@ -490,3 +490,7 @@ path = "tests/select_default_admission.rs"
 [[test]]
 name = "electrical_dimensions_guest"
 path = "tests/electrical_dimensions_guest.rs"
+
+[[test]]
+name = "local_binding_permission_compat"
+path = "tests/local_binding_permission_compat.rs"
