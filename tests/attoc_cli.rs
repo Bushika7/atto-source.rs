@@ -129,3 +129,23 @@ fn explicit_literal_set_preserves_scalar_copy_and_mutability() {
         }
     }
 }
+
+#[test]
+fn implicit_local_profile_keeps_legacy_and_rejects_scope_escape() {
+    let class = "define class Cell as pub let int number = 21; end\n";
+    let good = format!("{class}pub fnc main(): int {{ const Cell v = new Cell(); const Cell y = v; const z = y; return v.number+y.number+z.number; }}");
+    assert!(atto_compiler::compile(&good).is_err());
+    assert!(atto_compiler::compile_implicit_local_loans_v1(&good).unwrap().starts_with(b"\0asm"));
+    for body in [
+        "const Cell v = new Cell(); const Cell y = v; const Cell w = take! v; return w.number;",
+        "const Cell v = new Cell(); const Cell y = v; const Cell w = take! y; return w.number;",
+        "const Cell v = new Cell(); const Cell y = v; y.number = 42; return y.number;",
+        "const Cell v = new Cell(); val Cell y = v; return y.number;",
+        "const Cell v = new Cell(); const Cell y = v; block { const Cell v = new Cell(); } return y.number;",
+    ] {
+        let source=format!("{class}pub fnc main(): int {{ {body} }}");
+        assert!(atto_compiler::compile_implicit_local_loans_v1(&source).is_err(),"{body}");
+    }
+    let returned=format!("{class}fnc bad(): Cell {{ const Cell v = new Cell(); const Cell y = v; return v; }} pub fnc main(): int {{ return 0; }}");
+    assert!(atto_compiler::compile_implicit_local_loans_v1(&returned).is_err());
+}
