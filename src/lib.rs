@@ -1013,19 +1013,25 @@ mod abi {
     /// Returns 0 on success, 1 on a diagnostic. On error `result_length` is 0.
     #[no_mangle]
     pub extern "C" fn compile(length: i32) -> i32 {
-        compile_mode(length, false, None)
+        compile_mode(length, false, false, None)
     }
 
     #[no_mangle]
     pub extern "C" fn compile_strict_i64(length: i32) -> i32 {
-        compile_mode(length, true, None)
+        compile_mode(length, true, false, None)
+    }
+
+    /// Restore the existing ABI v2 checked ESM target. No source rewriting or JS fallback.
+    #[no_mangle]
+    pub extern "C" fn compile_js(length: i32) -> i32 {
+        compile_mode(length, false, true, None)
     }
 
     /// Optional checked source-index ABI. Input is source bytes followed by
     /// logical-unit bytes, both bounded by the existing shared input capacity.
     #[no_mangle]
     pub extern "C" fn compile_index_facts_v1(length: i32, unit_length: i32) -> i32 {
-        compile_mode(length, false, Some(unit_length))
+        compile_mode(length, false, false, Some(unit_length))
     }
 
     fn index_facts(source: &str, unit: &str) -> Result<Vec<u8>, Diagnostic> {
@@ -1058,7 +1064,7 @@ mod abi {
         Ok(bytes)
     }
 
-    fn compile_mode(length: i32, strict: bool, index_unit_length: Option<i32>) -> i32 {
+    fn compile_mode(length: i32, strict: bool, javascript: bool, index_unit_length: Option<i32>) -> i32 {
         STATE.with(|s| {
             let mut st = s.borrow_mut();
             st.bytes = Vec::new();
@@ -1109,9 +1115,13 @@ mod abi {
                     Ok(unit) => index_facts(source, unit),
                     Err(_) => Err(Diagnostic::new(Pos { line: 1, col: 1 }, "E_INDEX_UNIT_ID", "logical unit is not UTF-8")),
                 }
-            } else if strict { super::compile_verified_strict(source) } else { super::compile(source) };
+            } else if javascript { super::compile_js(source).map(String::into_bytes) }
+              else if strict { super::compile_verified_strict(source) } else { super::compile(source) };
             match result {
                 Ok(bytes) => {
+                    if javascript && (bytes.is_empty() || bytes.len() > wasm::MAX_OUTPUT) {
+                        return fail(&mut st, Diagnostic::new(Pos {line:1,col:1}, "E_OUTPUT_LIMIT", "generated ESM exceeds output budget or is empty"));
+                    }
                     st.bytes = bytes;
                     0
                 }
