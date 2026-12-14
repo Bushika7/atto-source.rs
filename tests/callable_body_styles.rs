@@ -75,3 +75,15 @@ fn every_ordered_suspension_alias_pair_rejects_with_precise_diagnostic() {
     }
   }
 }
+
+#[test]
+fn nested_braced_if_does_not_steal_outer_keyword_elif() {
+  for word in ["elif", "elseif", "else if"] {
+    let outer = format!("pub fnc main(): int {{ if false then if true {{ return 0; }} {word} true then return 42; else return 1; fi return 2; }}");
+    assert!(compile(&outer).is_ok(), "{outer}: {:?}", compile(&outer).err());
+    let inner = format!("pub fnc main(): int {{ if true then if false {{ return 0; }} {word} true {{ return 42; }} fi return 1; }}");
+    assert!(compile(&inner).is_ok(), "{inner}: {:?}", compile(&inner).err());
+    let missing = format!("pub fnc main(): int {{ if false then if true {{ return 0; }} {word} true then return 42; }}");
+    assert!(compile(&missing).is_err(), "{missing}");
+  }
+}

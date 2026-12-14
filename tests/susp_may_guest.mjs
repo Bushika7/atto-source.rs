@@ -40,6 +40,26 @@ try {
  console.log('SUSP_MAY_READY_INT PASS result=42 cooperative_turns=1 external_request=0 unmarked_rejected=1');
 
  if (!process.argv.includes('--ready-int-only')) {
+ // Observe branch selection, not just parser admission. Each outer
+ // keyword arm and nested braced arm has a distinct wrong-path value.
+ for(const [i,word] of ['elif','elseif','else if'].entries()){
+  const cases=[
+    ['outer',`pub fnc main(): int { if false then if true { return 0; } ${word} true then return 42; else return 1; fi return 2; }`],
+    ['inner',`pub fnc main(): int { if true then if false { return 0; } ${word} true { return 42; } fi return 1; }`]
+  ];
+  for(const [kind,source] of cases){
+    const input=join(work,`nested-${i}-${kind}.atto`),output=join(work,`nested-${i}-${kind}.wasm`);
+    writeFileSync(input,source);
+    const run=spawnSync(attoc,[input,'-o',output],{encoding:'utf8',timeout:30000,maxBuffer:1<<20});
+    assert.ifError(run.error);assert.equal(run.signal,null);assert.equal(run.status,0,run.stderr);
+    const mod=new WebAssembly.Module(readFileSync(output));
+    assert.deepEqual(WebAssembly.Module.imports(mod),[]);
+    const guest=new WebAssembly.Instance(mod,{}).exports;
+    assert.equal(guest.main(),42n,source);
+    assert.equal(guest.panic_code.value,0);
+    console.log('NESTED_CONDITIONAL_GUEST PASS',word,kind);
+  }
+ }
  for(const c of m.cases){
   try {
    const source=join(fixtures,c.id+'.atto'),out=join(work,c.id+'.wasm');

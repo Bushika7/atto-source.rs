@@ -3209,17 +3209,37 @@ impl Parser {
         if braced {
             arms.push((cond, self.parse_block()?));
             loop {
-                if self.eat_word("elif")
-                    || self.eat_word("elseif")
-                    || (self.is_word("else") && self.word_at(1) == Some("if") && {
-                        self.advance();
-                        self.advance();
-                        true
-                    })
-                {
-                    self.grow(1)?;
-                    let c = self.parse_cond_head()?;
-                    arms.push((c, self.parse_block()?));
+                // An outer keyword-delimited arm may follow a nested braced
+                // conditional. Parse the ambiguous head speculatively on an
+                // isolated parser snapshot, and commit only a braced arm.
+                let elif_head = matches!(self.word_at(0), Some("elif" | "elseif"))
+                    || (self.is_word("else") && self.word_at(1) == Some("if"));
+                if elif_head {
+                    if self.active_keyword_if != 0 {
+                        let mut trial = self.clone();
+                        if trial.eat_word("else") {
+                            trial.expect_word("if")?;
+                        } else {
+                            trial.advance();
+                        }
+                        trial.grow(1)?;
+                        let c = trial.parse_cond_head()?;
+                        if *trial.peek() != Tok::LBrace {
+                            // Leave the entire head for the outer keyword if.
+                            break;
+                        }
+                        *self = trial;
+                        arms.push((c, self.parse_block()?));
+                    } else {
+                        if self.eat_word("else") {
+                            self.expect_word("if")?;
+                        } else {
+                            self.advance();
+                        }
+                        self.grow(1)?;
+                        let c = self.parse_cond_head()?;
+                        arms.push((c, self.parse_block()?));
+                    }
                 } else if self.is_word("else")
                     && (self.active_keyword_if == 0 || *self.peek_at(1) == Tok::LBrace)
                     && self.eat_word("else")
