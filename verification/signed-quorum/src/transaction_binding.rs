@@ -13,6 +13,12 @@ pub struct Participant {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Prepared {
+    pub plan_digest: Value,
+    pub participant: Participant,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Decision {
     Commit,
     Abort,
@@ -77,11 +83,11 @@ impl Plan {
     }
 
     /// Structural equality of complete trusted prepare evidence, not authentication.
-    pub fn check_prepares(&self, receipts: &[Participant]) -> Result<(), BindingError> {
-        if receipts.len() != self.participants.len() {
+    pub fn check_prepares(&self, receipts: &[Prepared]) -> Result<(), BindingError> {
+        if receipts.len() != self.participants.len() || receipts.iter().any(|r| r.plan_digest != self.digest) {
             return Err(BindingError::IncompletePrepare);
         }
-        let mut ordered = receipts.to_vec();
+        let mut ordered: Vec<_> = receipts.iter().map(|r| r.participant).collect();
         ordered.sort_by_key(|p| p.id);
         if ordered != self.participants {
             return Err(BindingError::IncompletePrepare);
@@ -93,7 +99,7 @@ impl Plan {
     /// Does not authorize a resource mutation or establish current leadership.
     pub fn certify(
         &self, roster: &Roster, ballot: u64, decision: Decision,
-        trusted_prepares: &[Participant], votes: &[AcceptVote],
+        trusted_prepares: &[Prepared], votes: &[AcceptVote],
     ) -> Result<Certificate, BindingError> {
         if roster.domain != self.domain {
             return Err(BindingError::WrongDomain);
@@ -117,6 +123,9 @@ mod tests {
     }
     fn plan(tenant: u8, tx: u8, parts: Vec<Participant>) -> Plan {
         Plan::new([1; 16], [tenant; 16], [tx; 16], parts).unwrap()
+    }
+    fn receipts(p: &Plan) -> Vec<Prepared> {
+        parts().into_iter().map(|participant| Prepared {plan_digest:p.digest(),participant}).collect()
     }
     fn hex(bytes: Value) -> String {
         bytes.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join("")
@@ -153,22 +162,24 @@ mod tests {
             for mask in 0..(1usize<<n) {
                 let selected:Vec<_>=votes.iter().enumerate().filter(|(i,_)|mask&(1<<i)!=0).map(|(_,v)|*v).collect();
                 for prepared in 0..8 {
-                    let receipts:Vec<_>=parts().into_iter().enumerate().filter(|(i,_)|prepared&(1<<i)!=0).map(|(_,p)|p).collect();
+                    let receipts:Vec<_>=receipts(&p).into_iter().enumerate().filter(|(i,_)|prepared&(1<<i)!=0).map(|(_,p)|p).collect();
                     assert_eq!(p.certify(&roster,ballot,Decision::Commit,&receipts,&selected).is_ok(),
                         selected.len()>usize::from(n)/2 && prepared==7);
                 }
             }
             let good=&votes[..usize::from(n)/2+1];
-            assert!(p.certify(&roster,ballot,Decision::Commit,&parts(),good).is_ok());
-            let mut dup=parts();dup[1]=dup[0];
+            assert!(p.certify(&roster,ballot,Decision::Commit,&receipts(&p),good).is_ok());
+            let mut dup=receipts(&p);dup[1]=dup[0];
             assert!(p.certify(&roster,ballot,Decision::Commit,&dup,good).is_err());
-            let mut stale=parts();stale[1].epoch-=1;
+            let mut stale=receipts(&p);stale[1].participant.epoch-=1;
             assert!(p.certify(&roster,ballot,Decision::Commit,&stale,good).is_err());
-            assert!(plan(4,3,parts()).certify(&roster,ballot,Decision::Commit,&parts(),good).is_err());
-            assert!(plan(2,4,parts()).certify(&roster,ballot,Decision::Commit,&parts(),good).is_err());
+            assert!(plan(4,3,parts()).certify(&roster,ballot,Decision::Commit,&receipts(&p),good).is_err());
+            assert!(plan(2,4,parts()).certify(&roster,ballot,Decision::Commit,&receipts(&p),good).is_err());
             assert!(p.certify(&roster,ballot,Decision::Abort,&[],good).is_err());
+            let mut foreign=receipts(&p);foreign[0].plan_digest=plan(2,4,parts()).digest();
+            assert!(p.certify(&roster,ballot,Decision::Commit,&foreign,good).is_err());
             let other=Roster::new([4;16],&entries).unwrap();
-            assert_eq!(p.certify(&other,ballot,Decision::Commit,&parts(),good),Err(BindingError::WrongDomain));
+            assert_eq!(p.certify(&other,ballot,Decision::Commit,&receipts(&p),good),Err(BindingError::WrongDomain));
             let value=p.decision_value(Decision::Abort);
             let abort:Vec<_>=keys.iter().enumerate().map(|(i,k)|{
                 let signer=[(i+1) as u8;16];
