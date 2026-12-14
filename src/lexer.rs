@@ -7,6 +7,8 @@
 //! they can be rejected with a precise diagnostic instead of a generic error.
 
 use crate::diag::{Diagnostic, Pos};
+#[path = "pipe_template_v1.rs"]
+mod pipe_template_v1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Tok {
@@ -16,7 +18,10 @@ pub enum Tok {
     Int(Option<u64>),
     /// Float literal, stored as `f64::to_bits` so `Tok` stays `Eq`.
     Float(u64),
+    Duration(u64),
     Str(String),
+    /// A value-only pipe template. Never a quoted import path or metadata literal.
+    PipeStr(String),
     LParen,
     RParen,
     LBrace,
@@ -54,10 +59,13 @@ pub enum Tok {
     Question,
     Pipe,
     PipeGt,
+    PipeLt,
     Amp,
     Caret,
     Tilde,
     At,
+    // Compiler-only marker; never emitted by lex.
+    CheckedFileExport,
     Eof,
 }
 
@@ -157,7 +165,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
         if c == '\0' {
             return Err(Diagnostic::new(pos, "E_NUL", "NUL characters are not allowed in source"));
         }
-        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+        if matches!(c, ' ' | '\t' | '\r' | '\n' | '\u{b}' | '\u{c}') {
             bump!();
             continue;
         }
@@ -175,6 +183,9 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                 }
                 if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
                     depth += 1;
+                    if depth > 64 {
+                        return Err(Diagnostic::new(pos, "E_SOURCE_LIMIT", "block comment nesting exceeds 64"));
+                    }
                     bump!();
                     bump!();
                 } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
@@ -193,6 +204,21 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
         if out.len() >= MAX_TOKENS {
             return Err(Diagnostic::new(pos, "E_SOURCE_LIMIT", "too many tokens"));
         }
+        // A pipe template is an ordinary typed value only, never authority-bearing
+        // quoted source metadata. The parser recognizes a distinct token.
+        if pipe_template_v1::has_opener(&chars, i) {
+            let (end, value) = pipe_template_v1::static_value(&chars, i, MAX_STRING_BYTES)
+                .map_err(|code| Diagnostic::new(pos, code, "pipe template lexical boundary"))?;
+            while i < end { bump!(); }
+            out.push(Token { tok: Tok::PipeStr(value), pos });
+            continue;
+        }
+        // Exact standalone suspension-effect aliases, outside literals/comments.
+        if matches!(c, '⧖' | '∂') {
+            bump!();
+            out.push(Token { tok: Tok::Ident("suspends".into()), pos });
+            continue;
+        }
         if c.is_alphabetic() || c == '_' {
             let mut s = String::new();
             while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
@@ -202,7 +228,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
             // Mandatory separator for complete Atto keyword suffixes.
             // Keep != and exact !eq comparison token boundaries unchanged.
             if matches!(s.as_str(), "trap" | "throw" | "raise" | "panic" | "copy"
-                | "take" | "borrow" | "share" | "pin" | "drop" | "pipe" | "rpipe" | "stop" | "expand")
+                | "take" | "move" | "borrow" | "share" | "mut" | "pin" | "drop" | "pipe" | "rpipe" | "stop" | "expand")
                 && chars.get(i) == Some(&'!')
                 && chars.get(i + 1) != Some(&'=')
                 && !(chars.get(i + 1) == Some(&'e') && chars.get(i + 2) == Some(&'q')
@@ -213,6 +239,18 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                     return Err(Diagnostic::new(pos, "E_BANG_KEYWORD_WHITESPACE",
                         "whitespace required after bang keyword"));
                 }
+            }
+            // mut! is an exact spelling alias of the existing reserved mut
+            // qualifier. The separator guard above validates the single bang
+            // first. Emit the same token so every existing mutable binding,
+            // formal, receiver and borrow path uses its original checker/IR.
+            // Do not eat !=, !eq or a separated logical-not operator.
+            if s == "mut" && chars.get(i) == Some(&'!')
+                && chars.get(i + 1) != Some(&'=')
+                && !(chars.get(i + 1) == Some(&'e') && chars.get(i + 2) == Some(&'q')
+                    && chars.get(i + 3).map_or(true, |c| !c.is_alphanumeric() && *c != '_'))
+            {
+                bump!();
             }
             // Exception-control bangs are contiguous contextual spellings.
             // Keep !eq and != intact; do not consume whitespace or alter
@@ -331,6 +369,21 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                     "E_UNSUPPORTED_TYPE",
                     "imaginary literals are not supported by the browser compiler yet",
                 ));
+            }
+            // Duration literal: decimal digits immediately followed by ms or s.
+            if !floating && i < chars.len() && (chars[i] == 'm' || chars[i] == 's') {
+                let unit_len = if chars[i] == 'm' && chars.get(i + 1) == Some(&'s') { 2 }
+                    else if chars[i] == 's' { 1 } else { 0 };
+                let after = i + unit_len;
+                if unit_len > 0 && !(after < chars.len() && (chars[after].is_alphanumeric() || chars[after] == '_')) {
+                    let scale: u64 = if unit_len == 2 { 1 } else { 1000 };
+                    let ms = digits.parse::<u64>().ok().and_then(|v| v.checked_mul(scale))
+                        .filter(|v| *v <= i64::MAX as u64)
+                        .ok_or_else(|| Diagnostic::new(pos, "E_INTEGER_RANGE", "duration literal out of range"))?;
+                    for _ in 0..unit_len { bump!(); }
+                    out.push(Token { tok: Tok::Duration(ms), pos });
+                    continue;
+                }
             }
             if i < chars.len() && (chars[i].is_alphabetic() || chars[i] == '_') {
                 return Err(Diagnostic::new(pos, "E_INTEGER_LITERAL", "malformed integer literal"));
@@ -457,6 +510,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
             ('<', Some('=')) if i >= 2 && chars[i - 1] == '<' && chars[i - 2] == '<' =>
                 (Tok::Lt, 1),
             ('<', Some('-')) => (Tok::LeftArrow, 2),
+            ('<', Some('|')) => (Tok::PipeLt, 2),
             ('<', Some('=')) => (Tok::Le, 2),
             ('<', _) => (Tok::Lt, 1),
             ('>', Some('=')) if i >= 2 && chars[i - 1] == '>' && chars[i - 2] == '>' =>
@@ -465,7 +519,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
             ('>', _) => (Tok::Gt, 1),
             ('*', _) => (Tok::Star, 1),
             ('/', _) => (Tok::Slash, 1),
-            ('%', _) | ('^', Some('^')) => {
+            ('%', _) => {
                 return Err(Diagnostic::new(
                     pos,
                     "E_UNSUPPORTED",
@@ -495,6 +549,21 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
             }
             _ => return Err(Diagnostic::new(pos, "E_TOKEN", "unexpected character")),
         };
+        // Do not fuse a separated unary bang into an ownership operation.
+        // Exact !eq and != remain comparison syntax.
+        if tok == Tok::Bang
+            && !(chars.get(i + 1) == Some(&'e') && chars.get(i + 2) == Some(&'q')
+                && chars.get(i + 3).map_or(true, |c| !c.is_alphanumeric() && *c != '_'))
+        {
+            if let Some(Token { tok: Tok::Ident(word), pos: previous }) = out.last() {
+                if matches!(word.as_str(), "copy" | "borrow" | "take" | "move" | "share" | "freeze" | "weak" | "pin" | "drop")
+                    && (previous.line != pos.line || previous.col + word.chars().count() as u32 != pos.col)
+                {
+                    return Err(Diagnostic::new(pos, "E_BANG_KEYWORD_WHITESPACE",
+                        "ownership bang must be attached to its contextual keyword"));
+                }
+            }
+        }
         for _ in 0..len {
             bump!();
         }
@@ -578,5 +647,26 @@ fn mandatory_bang_keyword_separator_rejects_compact_forms() {
             assert!(lex(&source).is_err(), "{source}");
         }
         assert!(lex(&format!("{keyword} value")).is_ok(), "{keyword}");
+    }
+}
+
+
+#[cfg(test)]
+mod pipe_template_admission_tests {
+    use super::*;
+
+    #[test]
+    fn static_pipe_templates_publish_only_value_tokens() {
+        for (source, value) in [("@|x|", "x"), ("@@333|A | B333|", "A | B"), ("@@EOF|α😀 EOF|", "α😀 ")] {
+            assert!(matches!(&lex(source).unwrap()[0].tok, Tok::PipeStr(s) if s == value));
+        }
+        assert!(matches!(&lex("sql<>@@SQL|SELECT 1SQL|").unwrap()[3].tok, Tok::PipeStr(s) if s == "SELECT 1"));
+        assert_eq!(lex(&format!("@|{}|", "é".repeat(2049))).unwrap_err().code, "E_SOURCE_LIMIT");
+        assert_eq!(lex("@|\u{202e}|").unwrap_err().code, "E_PIPE_TEMPLATE_SOURCE_CONTROL");
+        assert_eq!(lex("@@|x|").unwrap_err().code, "E_PIPE_TEMPLATE_EMPTY_TAG");
+        assert_eq!(lex("@|${x}|").unwrap_err().code, "E_PIPE_TEMPLATE_INTERPOLATION_UNSUPPORTED");
+        assert!(matches!(&lex("@Doc").unwrap()[0].tok, Tok::At));
+        assert!(lex("/* @@bad tag| */ 7").is_ok());
+        assert!(matches!(&lex("\"@@EOF| @|\"").unwrap()[0].tok, Tok::Str(s) if s == "@@EOF| @|"));
     }
 }

@@ -264,3 +264,155 @@ for(const i of [0,Math.floor(count/2),count-1]){
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success(), "frame arena capacity regression: {}", String::from_utf8_lossy(&output.stderr));
 }
+
+#[test]
+fn ready_integer_await_is_a_real_cooperative_turn_and_preserves_value() {
+    let src = "pub susp fnc main(): int { val n=40; val a=await n; await 7; return await (a + 2); }";
+    let wasm = compile(src).expect("compile ready-int await");
+    let driver = r#"
+const assert = require('node:assert/strict');
+const mod = new WebAssembly.Module(require('node:fs').readFileSync(0));
+assert.deepEqual(WebAssembly.Module.imports(mod), []);
+const x = new WebAssembly.Instance(mod, {}).exports;
+const h = x.atto_task_main();
+const statuses = [];
+for (let i=0;i<4;i++) statuses.push(x.atto_task_resume(h, 0n));
+assert.deepEqual(statuses, [6,6,6,0]);
+assert.equal(x.atto_task_result(h),42n);
+assert.equal(x.panic_code.value,0);
+x.atto_task_close(h);
+"#;
+    let mut child = Command::new("node").args(["-e", driver])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().expect("Node required for real cooperative guest test");
+    child.stdin.take().unwrap().write_all(&wasm).unwrap();
+    let output=child.wait_with_output().unwrap();
+    assert!(output.status.success(), "cooperative guest: {}", String::from_utf8_lossy(&output.stderr));
+    assert!(compile("pub fnc main(): int { return await 42; }").is_err());
+    assert!(compile("pub susp fnc main(): int { await true; return 42; }").is_err());
+}
+
+#[test]
+fn plain_scalar_task_loop_cooperates_on_existing_fuel_boundaries() {
+    let src = "pub susp fnc main(): int { let n=0; while n < 10000 do n=n+1; done return n; }";
+    let (wasm, bounds) = atto_compiler::compile_with_task_turn_bound(src)
+        .expect("bounded scalar loop");
+    assert_eq!(wasm, compile(src).unwrap());
+    assert_eq!(bounds.len(), 1);
+    let driver = r#"
+const assert = require('node:assert/strict');
+const moduleBytes = require('node:fs').readFileSync(0);
+const mod = new WebAssembly.Module(moduleBytes);
+assert.deepEqual(WebAssembly.Module.imports(mod), []);
+const x = new WebAssembly.Instance(mod, {}).exports;
+const h = x.atto_task_main();
+assert.deepEqual(Array.from({length:3}, () => x.atto_task_resume(h, 0n)), [6,6,0]);
+assert.equal(x.atto_task_result(h), 10000n);
+assert.equal(x.panic_code.value, 0);
+x.atto_task_close(h);
+"#;
+    let mut child = Command::new("node").args(["-e", driver])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().expect("Node required for real loop cooperation test");
+    child.stdin.take().unwrap().write_all(&wasm).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "loop cooperation guest: {}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
+fn checked_wake_epoch_rejects_replay_without_consuming_authority() {
+    let source = "pub susp fnc main(): int { await sleeper(1ms); await sleeper(2ms); return 42; }";
+    let wasm = atto_compiler::compile_checked_task_wakes(source).expect("compile checked wake profile");
+    assert_eq!(wasm, atto_compiler::compile_checked_task_wakes(source).unwrap());
+    assert!(atto_compiler::compile_checked_task_wakes("pub fnc main(): int { return 42; }").is_err());
+    let driver = r#"
+const assert = require('node:assert/strict');
+const mod = new WebAssembly.Module(require('node:fs').readFileSync(0));
+assert.deepEqual(WebAssembly.Module.imports(mod), []);
+assert.deepEqual(new Uint8Array(WebAssembly.Module.customSections(mod,'atto.task.checked_wake.v1')[0]),new Uint8Array([1]));
+const x = new WebAssembly.Instance(mod, {}).exports, h = x.atto_task_main();
+assert.equal(x.atto_task_resume, undefined);
+assert.equal(x.atto_task_wake_epoch(h), 0);
+assert.equal(x.atto_task_resume_checked(h,0n,0),5);
+assert.equal(x.atto_task_request(h),1n);
+assert.equal(x.atto_task_wake_epoch(h),1);
+for(const ticket of [0,2,-1,2147483647]){
+  assert.throws(()=>x.atto_task_resume_checked(h,0n,ticket),WebAssembly.RuntimeError);
+  assert.equal(x.atto_task_wake_epoch(h),1);
+  assert.equal(x.atto_task_request(h),1n);
+}
+assert.equal(x.atto_task_resume_checked(h,0n,1),5);
+assert.equal(x.atto_task_wake_epoch(h),2);
+assert.equal(x.atto_task_request(h),2n);
+assert.equal(x.atto_task_resume_checked(h,0n,2),0);
+assert.equal(x.atto_task_result(h),42n);
+assert.throws(()=>x.atto_task_resume_checked(h,0n,3),WebAssembly.RuntimeError);
+x.atto_task_close(h);
+const next=x.atto_task_main();
+assert.equal(next & 0xffffffffn,h & 0xffffffffn);
+assert.notEqual(next,h);
+assert.equal(x.atto_task_wake_epoch(next),0);
+assert.throws(()=>x.atto_task_resume_checked(h,0n,0),WebAssembly.RuntimeError);
+assert.equal(x.atto_task_resume_checked(next,0n,0),5);
+x.atto_task_close(next);
+"#;
+    let mut child = Command::new("node").args(["-e",driver])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().expect("Node required for checked wake guest");
+    child.stdin.take().unwrap().write_all(&wasm).unwrap();
+    let output=child.wait_with_output().unwrap();
+    assert!(output.status.success(), "checked wake guest: {}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
+fn exhausted_generation_cannot_silently_unlink_closed_frame() {
+    let wasm=compile("pub susp fnc main(): int { await sleeper(1ms); return 42; }").unwrap();
+    let driver=r#"
+const assert=require('node:assert/strict');
+const x=new WebAssembly.Instance(new WebAssembly.Module(require('node:fs').readFileSync(0)),{}).exports;
+const h=x.atto_task_main();
+x.atto_task_close(h);
+// Trusted-host fault injection to reach the generation boundary without billions of cycles.
+const ptr=Number(h & 0xffffffffn);
+new DataView(x.memory.buffer).setUint32(ptr+12,0xffffffff,true);
+for(let i=0;i<2;i++) assert.throws(()=>x.atto_task_main(),WebAssembly.RuntimeError);
+assert.equal(x.panic_code.value,7);
+"#;
+    let mut child=Command::new("node").args(["-e",driver])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().expect("Node required for generation boundary guest");
+    child.stdin.take().unwrap().write_all(&wasm).unwrap();
+    let output=child.wait_with_output().unwrap();
+    assert!(output.status.success(),"generation boundary guest: {}",String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
+fn trapping_child_argument_never_admits_an_unpublished_frame() {
+    let source = "fnc bad(int z): int { return Integer.rem(1,z); } susp fnc child(int n): int { await sleeper(1ms); return n; } pub susp fnc main(): int { return await child(bad(0)); }";
+    let wasm=compile(source).expect("compile actual child argument");
+    let driver=r#"
+const a=require('node:assert/strict');
+const x=new WebAssembly.Instance(new WebAssembly.Module(require('node:fs').readFileSync(0)),{}).exports;
+const h=x.atto_task_main();
+a.throws(()=>x.atto_task_resume(h,0n),WebAssembly.RuntimeError);
+const next=x.atto_task_main();
+// Only root h occupied a slot: argument failure must not allocate a child.
+a.equal(Number(h & 0xffffffffn)-Number(next & 0xffffffffn),552);
+"#;
+    let mut c=Command::new("node").args(["-e",driver]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    c.stdin.take().unwrap().write_all(&wasm).unwrap();
+    let o=c.wait_with_output().unwrap();
+    assert!(o.status.success(),"{}",String::from_utf8_lossy(&o.stderr));
+}
+
+#[test]
+fn child_argument_values_preserve_scalar_bits_and_order() {
+    let source = r#"fnc mark(int n): int { stdio.println(n); return n; }
+      susp fnc child(int a, bool yes, float f, int b): int {
+        await sleeper(1ms);
+        if yes && f eq 1.5 then return a+b; fi return 0;
+      }
+      pub susp fnc main(): int { return await child(mark(40),true,1.5,mark(2)); }"#;
+    let got=run(source);
+    assert_eq!(got,r#"{"value":"42","stdout":"40\n2\n","now":1}"#);
+}
