@@ -208,6 +208,12 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
             return Err(Diagnostic::new(pos, "E_PIPE_TEMPLATE_BACKEND_UNSUPPORTED",
                 "typed String and checked-provider lowering required"));
         }
+        // Exact standalone suspension-effect aliases, outside literals/comments.
+        if matches!(c, '⧖' | '∂') {
+            bump!();
+            out.push(Token { tok: Tok::Ident("suspends".into()), pos });
+            continue;
+        }
         if c.is_alphabetic() || c == '_' {
             let mut s = String::new();
             while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
