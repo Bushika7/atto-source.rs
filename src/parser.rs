@@ -2842,10 +2842,6 @@ impl Parser {
             Some("do") if self.word_at(1) == Some("maybe") => {
                 Err(unsupported(pos, "'do maybe' value matching"))
             }
-            // A procedural select is detached under the Future-first contract.
-            // The former default-only lexical block could return from the caller
-            // or borrow its stack. Fail closed until supervised scheduling,
-            // capture checking and terminal error delivery are implemented.
             Some("do") if self.word_at(1) == Some("select") => {
                 Err(unsupported(pos, "supervised detached 'do select' (legacy lexical block retired)"))
             }
@@ -4227,6 +4223,31 @@ impl Parser {
                 }
                 self.advance();
                 return Ok(Expr { kind: self.parse_susp_lambda()?, pos });
+            }
+            // A sole-default literal has no registration, observable arm effect,
+            // owned payload, or pending completion. Explicit await is therefore
+            // equivalent to the checked scalar itself, with no Future allocation.
+            // Do not admit general event arms or erase arbitrary expressions.
+            Tok::Ident(s) if s == "await" && self.in_suspending
+                && self.word_at(1) == Some("select") => {
+                self.advance();
+                self.advance();
+                self.expect(Tok::Lt, "'<' after select")?;
+                if self.parse_type()? != Type::Int {
+                    return Err(Diagnostic::new(pos, "E_UNSUPPORTED", "ready select supports only int"));
+                }
+                self.expect(Tok::Gt, "'>' after select result type")?;
+                self.expect(Tok::LBrace, "'{' after select")?;
+                self.expect_word("default")?;
+                self.expect(Tok::Colon, "':' after default")?;
+                self.expect(Tok::Arrow, "'->' before default value")?;
+                let value = match self.peek().clone() {
+                    Tok::Int(Some(n)) => { self.advance(); n },
+                    _ => return Err(Diagnostic::new(self.pos(), "E_UNSUPPORTED",
+                        "ready select requires one nonnegative int literal; other arms are not lowered")),
+                };
+                self.expect(Tok::RBrace, "'}' after sole default value")?;
+                return Ok(Expr { kind: ExprKind::Int(Some(value)), pos });
             }
             Tok::Ident(s) if s == "await" && self.in_suspending => {
                 self.advance();
