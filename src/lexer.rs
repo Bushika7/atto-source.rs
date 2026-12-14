@@ -165,7 +165,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
         if c == '\0' {
             return Err(Diagnostic::new(pos, "E_NUL", "NUL characters are not allowed in source"));
         }
-        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+        if matches!(c, ' ' | '\t' | '\r' | '\n' | '\u{b}' | '\u{c}') {
             bump!();
             continue;
         }
@@ -183,6 +183,9 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                 }
                 if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
                     depth += 1;
+                    if depth > 64 {
+                        return Err(Diagnostic::new(pos, "E_SOURCE_LIMIT", "block comment nesting exceeds 64"));
+                    }
                     bump!();
                     bump!();
                 } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
@@ -225,7 +228,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
             // Mandatory separator for complete Atto keyword suffixes.
             // Keep != and exact !eq comparison token boundaries unchanged.
             if matches!(s.as_str(), "trap" | "throw" | "raise" | "panic" | "copy"
-                | "take" | "borrow" | "share" | "pin" | "drop" | "pipe" | "rpipe" | "stop" | "expand")
+                | "take" | "move" | "borrow" | "share" | "mut" | "pin" | "drop" | "pipe" | "rpipe" | "stop" | "expand")
                 && chars.get(i) == Some(&'!')
                 && chars.get(i + 1) != Some(&'=')
                 && !(chars.get(i + 1) == Some(&'e') && chars.get(i + 2) == Some(&'q')
@@ -236,6 +239,18 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                     return Err(Diagnostic::new(pos, "E_BANG_KEYWORD_WHITESPACE",
                         "whitespace required after bang keyword"));
                 }
+            }
+            // mut! is an exact spelling alias of the existing reserved mut
+            // qualifier. The separator guard above validates the single bang
+            // first. Emit the same token so every existing mutable binding,
+            // formal, receiver and borrow path uses its original checker/IR.
+            // Do not eat !=, !eq or a separated logical-not operator.
+            if s == "mut" && chars.get(i) == Some(&'!')
+                && chars.get(i + 1) != Some(&'=')
+                && !(chars.get(i + 1) == Some(&'e') && chars.get(i + 2) == Some(&'q')
+                    && chars.get(i + 3).map_or(true, |c| !c.is_alphanumeric() && *c != '_'))
+            {
+                bump!();
             }
             // Exception-control bangs are contiguous contextual spellings.
             // Keep !eq and != intact; do not consume whitespace or alter
@@ -534,6 +549,21 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
             }
             _ => return Err(Diagnostic::new(pos, "E_TOKEN", "unexpected character")),
         };
+        // Do not fuse a separated unary bang into an ownership operation.
+        // Exact !eq and != remain comparison syntax.
+        if tok == Tok::Bang
+            && !(chars.get(i + 1) == Some(&'e') && chars.get(i + 2) == Some(&'q')
+                && chars.get(i + 3).map_or(true, |c| !c.is_alphanumeric() && *c != '_'))
+        {
+            if let Some(Token { tok: Tok::Ident(word), pos: previous }) = out.last() {
+                if matches!(word.as_str(), "copy" | "borrow" | "take" | "move" | "share" | "freeze" | "weak" | "pin" | "drop")
+                    && (previous.line != pos.line || previous.col + word.chars().count() as u32 != pos.col)
+                {
+                    return Err(Diagnostic::new(pos, "E_BANG_KEYWORD_WHITESPACE",
+                        "ownership bang must be attached to its contextual keyword"));
+                }
+            }
+        }
         for _ in 0..len {
             bump!();
         }
