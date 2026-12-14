@@ -542,3 +542,7 @@ path = "tests/select_default_admission.rs"
 [[test]]
 name = "browser_project_v1"
 path = "tests/browser_project_v1.rs"
+
+[[test]]
+name = "mut_bang_alias_v1"
+path = "tests/mut_bang_alias_v1.rs"
