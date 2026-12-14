@@ -126,6 +126,8 @@ pub mod target_typed;
 /// Parse and reject unsupported top-level type declaration contracts before guest emission.
 pub mod type_declarations;
 pub mod wasm;
+/// Restricted checked-i64 scalar status/output-slot recovery profile.
+pub mod typed_overflow_wasm_v1;
 
 // Re-register existing source modules retained in the recovery tree.
 // Registration alone is not executable guest admission.
@@ -155,8 +157,13 @@ pub mod protocol_unary_cfg_v1;
 pub mod buffered_stdio;
 /// Owner-lane stdio continuation adapter; not a guest transport.
 pub mod stdio_scheduler;
+/// Owner-lane stdin descriptor lease; not guest lowering.
+pub mod stdin_lease_host;
+/// Owner-lane bounded byte framing; not guest lowering.
+pub mod stdin_byte_framer;
 mod static_stdio_display;
 pub mod hosted_dual_stdio_v1;
+pub mod hosted_stdin_match_v1;
 pub mod runtime_parking_effects;
 pub mod actor_scalar_signature;
 pub mod v2;
@@ -1007,42 +1014,85 @@ mod abi {
         STATE.with(|s| s.borrow().col)
     }
 
-    /// One-based ATP1 file ordinal, or zero when no file is attributable.
+    /// One-based request-local ATP1 record ordinal, zero if unattributed.
     #[no_mangle]
     pub extern "C" fn project_error_file_v1() -> u32 {
         STATE.with(|s| s.borrow().project_file)
     }
 
     #[derive(Clone, Copy)]
-    enum Mode { Scalar, Strict, Project, Transitive, Package }
-
-    /// Returns 0 on success, 1 on a diagnostic. On error `result_length` is 0.
-    #[no_mangle]
-    pub extern "C" fn compile(length: i32) -> i32 {
-        compile_mode(length, Mode::Scalar)
-    }
-
-    #[no_mangle]
-    pub extern "C" fn compile_strict_i64(length: i32) -> i32 {
-        compile_mode(length, Mode::Strict)
-    }
+    enum ProjectMode { OneHop, Transitive, Package }
 
     #[no_mangle]
     pub extern "C" fn compile_project_v1(length: i32) -> i32 {
-        compile_mode(length, Mode::Project)
+        compile_mode(length, false, false, None, Some(ProjectMode::OneHop))
     }
 
     #[no_mangle]
     pub extern "C" fn compile_project_transitive_v1(length: i32) -> i32 {
-        compile_mode(length, Mode::Transitive)
+        compile_mode(length, false, false, None, Some(ProjectMode::Transitive))
     }
 
     #[no_mangle]
     pub extern "C" fn compile_project_package_v1(length: i32) -> i32 {
-        compile_mode(length, Mode::Package)
+        compile_mode(length, false, false, None, Some(ProjectMode::Package))
     }
 
-    fn compile_mode(length: i32, mode: Mode) -> i32 {
+    /// Returns 0 on success, 1 on a diagnostic. On error `result_length` is 0.
+    #[no_mangle]
+    pub extern "C" fn compile(length: i32) -> i32 {
+        compile_mode(length, false, false, None, None)
+    }
+
+    #[no_mangle]
+    pub extern "C" fn compile_strict_i64(length: i32) -> i32 {
+        compile_mode(length, true, false, None, None)
+    }
+
+    /// Restore the existing ABI v2 checked ESM target. No source rewriting or JS fallback.
+    #[no_mangle]
+    pub extern "C" fn compile_js(length: i32) -> i32 {
+        compile_mode(length, false, true, None, None)
+    }
+
+    /// Optional checked source-index ABI. Input is source bytes followed by
+    /// logical-unit bytes, both bounded by the existing shared input capacity.
+    #[no_mangle]
+    pub extern "C" fn compile_index_facts_v1(length: i32, unit_length: i32) -> i32 {
+        compile_mode(length, false, false, Some(unit_length), None)
+    }
+
+    fn index_facts(source: &str, unit: &str) -> Result<Vec<u8>, Diagnostic> {
+        use crate::index_export::{self, FactsContext};
+        let pos = Pos { line: 1, col: 1 };
+        if !super::valid_index_unit(unit) {
+            return Err(Diagnostic::new(pos, "E_INDEX_UNIT_ID", "invalid logical unit path"));
+        }
+        if source.starts_with('\u{feff}') || source.contains('\0') {
+            return Err(Diagnostic::new(pos, "E_INDEX_SOURCE", "malformed source identity"));
+        }
+        if super::library::expand(source)? != source {
+            return Err(Diagnostic::new(pos, "E_INDEX_PROFILE", "library-expanded units require dependency manifests"));
+        }
+        index_export::begin();
+        let result = super::compile_inner(source, None);
+        let records = index_export::finish();
+        result?;
+        if records.is_empty() {
+            return Err(Diagnostic::new(pos, "E_INDEX_PROFILE", "compiler path has no recorded checked functions"));
+        }
+        let digest = crate::sha256::hex_digest(source.as_bytes());
+        let ctx = FactsContext { unit, source, source_sha256: &digest,
+            compiler: "atto-source.rs", compiler_version: super::COMPILER_VERSION,
+            compiler_git_sha: None, rejected: None };
+        let bytes = index_export::facts_lines(&records, &ctx).into_bytes();
+        if bytes.len() > 1 << 20 {
+            return Err(Diagnostic::new(pos, "E_INDEX_OUTPUT_LIMIT", "index receipt exceeds 1 MiB"));
+        }
+        Ok(bytes)
+    }
+
+    fn compile_mode(length: i32, strict: bool, javascript: bool, index_unit_length: Option<i32>, project_mode: Option<ProjectMode>) -> i32 {
         STATE.with(|s| {
             let mut st = s.borrow_mut();
             st.bytes = Vec::new();
@@ -1061,7 +1111,9 @@ mod abi {
                 st.col = d.pos.col;
                 1
             };
-            if length < 0 || length as usize > SOURCE_CAP {
+            let unit_length = index_unit_length.unwrap_or(0);
+            if length < 0 || unit_length < 0 || length as usize > SOURCE_CAP
+                || unit_length as usize > SOURCE_CAP - length as usize {
                 return fail(
                     &mut st,
                     Diagnostic::new(
@@ -1075,16 +1127,14 @@ mod abi {
             let input: &[u8] = unsafe {
                 std::slice::from_raw_parts(std::ptr::addr_of!(INPUT).cast::<u8>(), length as usize)
             };
-            // ATP1/ATM1 are binary frames; validate through the actual checked
-            // project compiler before attempting single-source UTF-8 decoding.
-            let project = match mode {
-                Mode::Project => Some(super::browser_project_v1::compile_request_located(input)),
-                Mode::Transitive => Some(super::browser_project_v1::compile_request_transitive_located(input)),
-                Mode::Package => Some(super::browser_project_v1::compile_package_request(input).map_err(
-                    super::browser_project_v1::ProjectDiagnostic::from)),
-                Mode::Scalar | Mode::Strict => None,
-            };
-            if let Some(result) = project {
+            // Project transport is binary; do not pass it to the single-source decoder.
+            if let Some(mode) = project_mode {
+                let result = match mode {
+                    ProjectMode::OneHop => super::browser_project_v1::compile_request_located(input),
+                    ProjectMode::Transitive => super::browser_project_v1::compile_request_transitive_located(input),
+                    ProjectMode::Package => super::browser_project_v1::compile_package_request(input).map_err(
+                        super::browser_project_v1::ProjectDiagnostic::from),
+                };
                 return match result {
                     Ok(bytes) => { st.bytes = bytes; 0 }
                     Err(d) => {
@@ -1102,9 +1152,21 @@ mod abi {
                     )
                 }
             };
-            let result = if matches!(mode, Mode::Strict) { super::compile_verified_strict(source) } else { super::compile(source) };
+            let result = if index_unit_length.is_some() {
+                // SAFETY: the combined input lengths were checked before reading.
+                let raw = unsafe { std::slice::from_raw_parts(
+                    std::ptr::addr_of!(INPUT).cast::<u8>().add(length as usize), unit_length as usize) };
+                match std::str::from_utf8(raw) {
+                    Ok(unit) => index_facts(source, unit),
+                    Err(_) => Err(Diagnostic::new(Pos { line: 1, col: 1 }, "E_INDEX_UNIT_ID", "logical unit is not UTF-8")),
+                }
+            } else if javascript { super::compile_js(source).map(String::into_bytes) }
+              else if strict { super::compile_verified_strict(source) } else { super::compile(source) };
             match result {
                 Ok(bytes) => {
+                    if javascript && (bytes.is_empty() || bytes.len() > wasm::MAX_OUTPUT) {
+                        return fail(&mut st, Diagnostic::new(Pos {line:1,col:1}, "E_OUTPUT_LIMIT", "generated ESM exceeds output budget or is empty"));
+                    }
                     st.bytes = bytes;
                     0
                 }
@@ -1119,3 +1181,8 @@ pub mod carrier_topology;
 
 /// Trusted host-only CPU execution credit prototype.
 pub mod execution_credit_broker;
+
+#[cfg(test)]
+mod stdin_lease_trace_tests;
+/// Serialized descriptor-local stdin broker, not guest lowering.
+pub mod stdin_descriptor_broker;
