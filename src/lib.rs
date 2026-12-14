@@ -1077,3 +1077,6 @@ pub mod carrier_topology;
 
 /// Trusted host-only CPU execution credit prototype.
 pub mod execution_credit_broker;
+
+#[cfg(test)]
+mod stdin_lease_trace_tests;
