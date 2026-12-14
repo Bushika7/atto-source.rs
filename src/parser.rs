@@ -2842,7 +2842,31 @@ impl Parser {
             Some("do") if self.word_at(1) == Some("maybe") => {
                 Err(unsupported(pos, "'do maybe' value matching"))
             }
-            Some("do") if matches!(self.word_at(1), Some("switch" | "select" | "nb")) => {
+            Some("do") if self.word_at(1) == Some("select") => {
+                self.advance();
+                self.advance();
+                if matches!(self.word_at(0), Some("first" | "fair" | "random")) {
+                    self.advance();
+                }
+                let braced = self.eat(&Tok::LBrace);
+                if !braced && !self.eat_word("over") {
+                    return Err(unsupported(pos, "'do select' outside default-only procedural form"));
+                }
+                if !self.eat_word("default") {
+                    return Err(unsupported(pos, "'do select' event arms"));
+                }
+                self.expect(Tok::Colon, "':' after default")?;
+                self.eat(&Tok::Arrow);
+                let body = self.parse_block()?;
+                if braced {
+                    self.expect(Tok::RBrace, "'}' after sole default arm")?;
+                } else {
+                    self.expect_word("end")?;
+                }
+                self.eat(&Tok::Semi);
+                Ok(Stmt::Block(body))
+            }
+            Some("do") if matches!(self.word_at(1), Some("switch" | "nb")) => {
                 Err(unsupported(pos, &format!("'do {}'", self.word_at(1).unwrap())))
             }
             // Narrow, executable Writable<string/int/bool/float> builtin.
