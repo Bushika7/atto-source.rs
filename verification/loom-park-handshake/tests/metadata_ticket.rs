@@ -15,6 +15,7 @@ fn check(skip_wait:bool){
                 fence(SeqCst);
                 let a=active.load(SeqCst);
                 let first=payload[a].load(SeqCst);
+                assert_eq!(first,a,"reader replica changed");
                 thread::yield_now();
                 let second=payload[a].load(SeqCst);
                 assert_eq!(first,second,"reader replica changed");
