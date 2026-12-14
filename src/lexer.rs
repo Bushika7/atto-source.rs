@@ -197,13 +197,6 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
         if out.len() >= MAX_TOKENS {
             return Err(Diagnostic::new(pos, "E_SOURCE_LIMIT", "too many tokens"));
         }
-        // Exact standalone suspension-effect symbols. Match only outside
-        // comments and literals; retain the original source position.
-        if matches!(c, '⧖' | '∂') {
-            bump!();
-            out.push(Token { tok: Tok::Ident("suspends".into()), pos });
-            continue;
-        }
         if c.is_alphabetic() || c == '_' {
             let mut s = String::new();
             while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
@@ -213,7 +206,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
             // Mandatory separator for complete Atto keyword suffixes.
             // Keep != and exact !eq comparison token boundaries unchanged.
             if matches!(s.as_str(), "trap" | "throw" | "raise" | "panic" | "copy"
-                | "take" | "move" | "borrow" | "share" | "pin" | "drop" | "pipe" | "rpipe" | "stop" | "expand")
+                | "take" | "borrow" | "share" | "pin" | "drop" | "pipe" | "rpipe" | "stop" | "expand")
                 && chars.get(i) == Some(&'!')
                 && chars.get(i + 1) != Some(&'=')
                 && !(chars.get(i + 1) == Some(&'e') && chars.get(i + 2) == Some(&'q')
@@ -599,7 +592,7 @@ mod bang_exception_keyword_tests {
 #[test]
 fn mandatory_bang_keyword_separator_rejects_compact_forms() {
     for keyword in ["trap!", "throw!", "raise!", "panic!", "copy!", "copy!!",
-        "take!", "move!", "borrow!", "share!", "pin!", "drop!", "pipe!", "rpipe!", "stop!", "expand!"] {
+        "take!", "borrow!", "share!", "pin!", "drop!", "pipe!", "rpipe!", "stop!", "expand!"] {
         for tail in ["value", "(42)", "/*comment*/ value", "", "\u{a0}value"] {
             let source = format!("{keyword}{tail}");
             assert!(lex(&source).is_err(), "{source}");

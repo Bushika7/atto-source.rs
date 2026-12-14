@@ -477,12 +477,3 @@ path = "tests/cross_file_linking.rs"
 [[test]]
 name = "const_import_link"
 path = "tests/const_import_link.rs"
-
-# Recovered production List and reusable pointer-slot regressions.
-[[test]]
-name = "list_pattern_guest"
-path = "tests/list_pattern_guest.rs"
-
-[[test]]
-name = "raw_pointer_slot"
-path = "tests/raw_pointer_slot.rs"

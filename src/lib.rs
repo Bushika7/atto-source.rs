@@ -418,10 +418,6 @@ where F: FnMut(&std::path::Path) -> std::io::Result<String> {
         return Err(Diagnostic::new(Pos { line: 1, col: 1 }, "E_ANNOTATION_LINK_UNVERIFIED",
             "annotated linked-source compilation requires a verified cross-file effect contract"));
     }
-    // Reusable slots authenticate original closed source before linking.
-    if raw_pointer_slot::present(&lexical) {
-        return compile_inner(source, Some(logical_path));
-    }
     // The CLI uses this entry even for files with no imports. Preserve the
     // same closed typed lane as the ordinary browser entry. Its complete
     // source grammar rejects imports before any loader can be invoked.
@@ -537,12 +533,6 @@ fn compile_inner_mode(source: &str, logical_path: Option<&std::path::Path>,
             _ => return Err(Diagnostic::new(pos, "E_VERIFY_UNSUPPORTED", "scalar contract did not produce a typed program")),
         }
     }
-    if raw_pointer_slot::present(&tokens) {
-        if javascript || coverage || capture.is_some() { return Err(projection_unsupported()); }
-        lexer::reject_unsafe_guest_tokens(&tokens)?;
-        let lowered = raw_pointer_slot::lower_slot(tokens, source)?;
-        return compile_prelexed_mode(lowered, logical_path, false, false, None, None);
-    }
     compile_prelexed_mode(tokens, logical_path, javascript, coverage, capture, None)
 }
 
@@ -654,10 +644,6 @@ fn compile_prelexed_mode(mut tokens: Vec<lexer::Token>, logical_path: Option<&st
     return_origin: Option<ReturnOrigin<'_>>) -> Result<Vec<u8>, Diagnostic> {
     if javascript && coverage { return Err(projection_unsupported()); }
     lexer::reject_unsafe_guest_tokens(&tokens)?;
-    if raw_pointer_slot::present(&tokens) {
-        return Err(Diagnostic::new(Pos { line: 1, col: 1 }, "E_POINTER_SLOT_PROFILE",
-            "reusable slots require original closed source"));
-    }
     // Preserve the existing preflight/lowering grammar for public classes.
     // Do not normalize actor/enum declarations or duplicate visibility.
     let is_word = |token: &lexer::Token, word: &str| {
@@ -716,17 +702,6 @@ fn compile_prelexed_mode(mut tokens: Vec<lexer::Token>, logical_path: Option<&st
     // Bounded, source-compiled scalar layout specialization: complete grammar
     // and checked nominal field offsets are required before any Wasm bytes.
     if let Some(program) = collection_layout_guest::try_lower(&source_tokens)? {
-        if javascript || coverage || capture.is_some() { return Err(projection_unsupported()); }
-        actor_stack_bound::verify(&program)?;
-        let bytes = wasm::emit(&program);
-        if bytes.len() > wasm::MAX_OUTPUT {
-            return Err(Diagnostic::new(Pos { line: 1, col: 1 },
-                "E_OUTPUT_LIMIT", "generated module exceeds 1 MiB"));
-        }
-        return Ok(bytes);
-    }
-    // Restore bounded checked List matching; no host interpreter or fallback.
-    if let Some(program) = list_pattern_guest::try_lower(&source_tokens)? {
         if javascript || coverage || capture.is_some() { return Err(projection_unsupported()); }
         actor_stack_bound::verify(&program)?;
         let bytes = wasm::emit(&program);
@@ -842,7 +817,7 @@ fn compile_prelexed_mode(mut tokens: Vec<lexer::Token>, logical_path: Option<&st
         nominal_lower::lower(lowered_modules.tokens)?)?)?)?;
     // Only the checked, bounded Copy-scalar Tuple profile can reach guest
     // lowering. Non-scalar tuple graphs/borrows fail closed before parser.
-    let toks = pointer_local::lower(tuple_binding_lower::lower(toks)?)?;
+    let toks = tuple_binding_lower::lower(toks)?;
     // Detached tasks require ownership, completion callbacks and supervisor
     // error routing. Parse-check early; NEVER execute them as synchronous I/O.
     if let Some(detached) = detached_io::inspect(&toks)?.first() {
