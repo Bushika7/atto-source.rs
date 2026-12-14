@@ -1080,3 +1080,5 @@ pub mod execution_credit_broker;
 
 #[cfg(test)]
 mod stdin_lease_trace_tests;
+/// Serialized bounded stdin byte framer; not guest lowering.
+pub mod stdin_byte_framer;
