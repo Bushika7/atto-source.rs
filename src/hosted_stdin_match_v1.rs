@@ -3,13 +3,29 @@
 //! then resumes once with a validated nominal outcome tag (0 record,1 EOF,2 error).
 use crate::{diag::{Diagnostic,Pos},lexer::{self,Tok,Token}};
 fn deny(pos:Pos)->Diagnostic{Diagnostic::new(pos,"E_HOSTED_STDIN_MATCH","closed checked stdin match required")}
-struct Parser{tokens:Vec<Token>,at:usize}
-impl Parser{
+struct Parser<'a>{tokens:Vec<Token>,at:usize,source:&'a str}
+impl Parser<'_>{
     fn pos(&self)->Pos{self.tokens.get(self.at).map(|x|x.pos).unwrap_or_default()}
     fn take(&mut self,t:Tok)->Result<(),Diagnostic>{if self.tokens.get(self.at).is_some_and(|x|x.tok==t){self.at+=1;Ok(())}else{Err(deny(self.pos()))}}
     fn word(&mut self,s:&str)->Result<(),Diagnostic>{self.take(Tok::Ident(s.into()))}
     fn is(&self,s:&str)->bool{matches!(self.tokens.get(self.at).map(|t|&t.tok),Some(Tok::Ident(x)) if x==s)}
-    fn status(&mut self)->Result<u8,Diagnostic>{match self.tokens.get(self.at).map(|t|&t.tok){Some(Tok::Int(Some(n))) if *n<=255=>{let v=*n as u8;self.at+=1;Ok(v)},_=>Err(deny(self.pos()))}}
+    fn status(&mut self)->Result<u8,Diagnostic>{
+        // The general lexer normalizes separators and some nondecimal
+        // literals. This narrow profile admits the same decimal spelling
+        // as the ESM frontend; validate the original lexeme at its position.
+        let pos=self.pos();
+        let Some(line)=self.source.split('\n').nth(pos.line.saturating_sub(1) as usize) else{return Err(deny(pos))};
+        let spelling:String=line.chars().skip(pos.col.saturating_sub(1) as usize)
+            .take_while(|c|c.is_ascii_alphanumeric()||*c=='_').collect();
+        let bytes=spelling.as_bytes();
+        if bytes.is_empty()||bytes.len()>64||!bytes[0].is_ascii_digit()||
+            !bytes[bytes.len()-1].is_ascii_digit()||
+            bytes.iter().any(|c|!c.is_ascii_digit()&&*c!=b'_')||
+            bytes.windows(2).any(|w|w==b"__"){return Err(deny(pos))}
+        match self.tokens.get(self.at).map(|t|&t.tok){
+            Some(Tok::Int(Some(n))) if *n<=255=>{let v=*n as u8;self.at+=1;Ok(v)},_=>Err(deny(pos))
+        }
+    }
 }
 fn uleb(b:&mut Vec<u8>,mut n:usize){loop{let v=(n&127) as u8;n>>=7;b.push(v|if n!=0{128}else{0});if n==0{break}}}
 fn constant(b:&mut Vec<u8>,n:u8){b.push(0x41);if n<64{b.push(n)}else{b.extend([n&127|128,n>>7]);}}
@@ -18,7 +34,7 @@ fn body(code:&mut Vec<u8>,b:&[u8]){uleb(code,b.len());code.extend_from_slice(b);
 pub fn compile(source:&str)->Result<Vec<u8>,Diagnostic>{
     if source.len()>crate::SOURCE_CAP{return Err(deny(Pos::default()))}
     let tokens=lexer::lex(source)?;lexer::reject_unsafe_guest_tokens(&tokens)?;
-    let mut p=Parser{tokens,at:0};
+    let mut p=Parser{tokens,at:0,source};
     p.word("pub")?;if p.is("susp"){p.word("susp")?}else{p.word("suspends")?}
     p.word("fnc")?;p.word("main")?;p.take(Tok::LParen)?;p.take(Tok::RParen)?;p.take(Tok::Colon)?;p.word("int")?;
     p.word("using")?;p.word("io")?;p.take(Tok::Comma)?;p.word("suspend")?;p.take(Tok::LBrace)?;
