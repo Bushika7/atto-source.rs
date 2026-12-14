@@ -444,3 +444,7 @@ path = "tests/dead_guard_division.rs"
 [[test]]
 name = "safe_signed_division"
 path = "tests/safe_signed_division.rs"
+
+[[test]]
+name = "physical_retirement_observer_race_v1"
+path = "tests/physical_retirement_observer_race_v1.rs"
