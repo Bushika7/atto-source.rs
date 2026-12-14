@@ -563,7 +563,7 @@ pub(crate) fn is_scoped_span_guest(tokens: &[lexer::Token]) -> Result<bool, Diag
         "Future", "AsyncGenerator", "ActorRef", "define", "declare", "class",
         "struct", "interface", "trait", "module", "namespace", "new", "yield",
         "try", "catch", "throw", "raise", "panic", "trap", "defer", "recover",
-        "select", "readch", "writech", "nb", "cb", "critical", "pipe",
+        "readch", "writech", "nb", "cb", "critical", "pipe",
         "export", "external", "internal", "protected",
     ];
 
@@ -573,6 +573,19 @@ pub(crate) fn is_scoped_span_guest(tokens: &[lexer::Token]) -> Result<bool, Diag
         || tokens.iter().filter(|t| word(t,"fnc")).count()!=1
         || tokens.iter().any(|t| matches!(&t.tok,Tok::Ident(s) if BANNED.contains(&s.as_str())))
     { return Ok(false); }
+    // Only procedural sole-default select is admitted to the scoped lane.
+    // The v2 parser independently requires exactly one braced default body.
+    for (index, token) in tokens.iter().enumerate() {
+        if word(token, "select") {
+            if index == 0 || !at(index - 1, "do") { return Ok(false); }
+            let mut j = index + 1;
+            if ["first", "fair", "random"].iter().any(|p| at(j, p)) { j += 1; }
+            if !at(j, "over") && !matches!(tokens.get(j).map(|t| &t.tok), Some(Tok::LBrace)) {
+                return Ok(false);
+            }
+            if !at(j + 1, "default") { return Ok(false); }
+        }
+    }
     // Closed, compiler-owned imports only. Validate the entire leading
     // header before allowing either the library expander or the v2 emitter
     // to select this lane. Optional simple aliases cannot grant any extra
@@ -973,10 +986,11 @@ mod abi {
         error: [u8; ERROR_CAP],
         line: u32,
         col: u32,
+        project_file: u32,
     }
 
     thread_local! {
-        static STATE: RefCell<State> = const { RefCell::new(State { bytes: Vec::new(), error: [0; ERROR_CAP], line: 0, col: 0 }) };
+        static STATE: RefCell<State> = const { RefCell::new(State { bytes: Vec::new(), error: [0; ERROR_CAP], line: 0, col: 0, project_file: 0 }) };
     }
     static mut INPUT: [u8; SOURCE_CAP] = [0; SOURCE_CAP];
 
@@ -1013,28 +1027,52 @@ mod abi {
         STATE.with(|s| s.borrow().col)
     }
 
+    /// One-based request-local ATP1 record ordinal, zero if unattributed.
+    #[no_mangle]
+    pub extern "C" fn project_error_file_v1() -> u32 {
+        STATE.with(|s| s.borrow().project_file)
+    }
+
+    #[derive(Clone, Copy)]
+    enum ProjectMode { OneHop, Transitive, Package }
+
+    #[no_mangle]
+    pub extern "C" fn compile_project_v1(length: i32) -> i32 {
+        compile_mode(length, false, false, None, Some(ProjectMode::OneHop))
+    }
+
+    #[no_mangle]
+    pub extern "C" fn compile_project_transitive_v1(length: i32) -> i32 {
+        compile_mode(length, false, false, None, Some(ProjectMode::Transitive))
+    }
+
+    #[no_mangle]
+    pub extern "C" fn compile_project_package_v1(length: i32) -> i32 {
+        compile_mode(length, false, false, None, Some(ProjectMode::Package))
+    }
+
     /// Returns 0 on success, 1 on a diagnostic. On error `result_length` is 0.
     #[no_mangle]
     pub extern "C" fn compile(length: i32) -> i32 {
-        compile_mode(length, false, false, None)
+        compile_mode(length, false, false, None, None)
     }
 
     #[no_mangle]
     pub extern "C" fn compile_strict_i64(length: i32) -> i32 {
-        compile_mode(length, true, false, None)
+        compile_mode(length, true, false, None, None)
     }
 
     /// Restore the existing ABI v2 checked ESM target. No source rewriting or JS fallback.
     #[no_mangle]
     pub extern "C" fn compile_js(length: i32) -> i32 {
-        compile_mode(length, false, true, None)
+        compile_mode(length, false, true, None, None)
     }
 
     /// Optional checked source-index ABI. Input is source bytes followed by
     /// logical-unit bytes, both bounded by the existing shared input capacity.
     #[no_mangle]
     pub extern "C" fn compile_index_facts_v1(length: i32, unit_length: i32) -> i32 {
-        compile_mode(length, false, false, Some(unit_length))
+        compile_mode(length, false, false, Some(unit_length), None)
     }
 
     fn index_facts(source: &str, unit: &str) -> Result<Vec<u8>, Diagnostic> {
@@ -1067,13 +1105,14 @@ mod abi {
         Ok(bytes)
     }
 
-    fn compile_mode(length: i32, strict: bool, javascript: bool, index_unit_length: Option<i32>) -> i32 {
+    fn compile_mode(length: i32, strict: bool, javascript: bool, index_unit_length: Option<i32>, project_mode: Option<ProjectMode>) -> i32 {
         STATE.with(|s| {
             let mut st = s.borrow_mut();
             st.bytes = Vec::new();
             st.error = [0; ERROR_CAP];
             st.line = 0;
             st.col = 0;
+            st.project_file = 0;
             let fail = |st: &mut State, d: Diagnostic| {
                 let msg = d.render();
                 let mut n = msg.len().min(ERROR_CAP - 1);
@@ -1101,6 +1140,22 @@ mod abi {
             let input: &[u8] = unsafe {
                 std::slice::from_raw_parts(std::ptr::addr_of!(INPUT).cast::<u8>(), length as usize)
             };
+            // Project transport is binary; do not pass it to the single-source decoder.
+            if let Some(mode) = project_mode {
+                let result = match mode {
+                    ProjectMode::OneHop => super::browser_project_v1::compile_request_located(input),
+                    ProjectMode::Transitive => super::browser_project_v1::compile_request_transitive_located(input),
+                    ProjectMode::Package => super::browser_project_v1::compile_package_request(input).map_err(
+                        super::browser_project_v1::ProjectDiagnostic::from),
+                };
+                return match result {
+                    Ok(bytes) => { st.bytes = bytes; 0 }
+                    Err(d) => {
+                        st.project_file = d.file_index.map_or(0, |i| u32::from(i) + 1);
+                        fail(&mut st, d.diagnostic)
+                    }
+                };
+            }
             let source = match std::str::from_utf8(input) {
                 Ok(s) => s,
                 Err(_) => {
