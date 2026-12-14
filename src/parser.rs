@@ -1393,6 +1393,12 @@ impl Parser {
                 FieldVisibility::Private
             } else { FieldVisibility::Private };
             let public = visibility == FieldVisibility::Public;
+            // Inline actor mtd receive is the same sealed ingress as bare
+            // receive. Keep the visibility and duplicate checks below; never
+            // parse it as an ordinary callable method or strip a general mtd.
+            if actor && self.is_word("mtd") && self.word_at(1) == Some("receive") {
+                self.advance();
+            }
             let word = self.word_at(0).map(str::to_owned);
             if visibility == FieldVisibility::Package
                 && (matches!(word.as_deref(), Some("static" | "constructor" | "fnc" | "method" | "receive"))
