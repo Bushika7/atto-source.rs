@@ -475,14 +475,12 @@ mod bounded_refinement {
                 2 => {
                     let result = q.take_sink();
                     let next = m.entries.iter().position(|e| e.state == State::Queued);
-                    if m.active.is_some() || m.failed || next.is_none() { assert!(result.is_none()); }
-                    else {
-                        let i = next.unwrap();
+                    if let Some(i) = next.filter(|_| m.active.is_none() && !m.failed) {
                         let (ticket, text) = result.unwrap();
                         assert_eq!(text, m.entries[i].text);
                         m.entries[i].state = State::Active;
                         m.active = Some((i, ticket));
-                    }
+                    } else { assert!(result.is_none()); }
                 }
                 3 | 4 => if let Some((i, ticket)) = m.active.take() {
                     let success = op == 3;
@@ -571,7 +569,8 @@ mod fast_path_refinement {
     const B: Owner=Owner{execution:1,generation:2};
     // Semantic snapshot intentionally excludes descriptor identity, but includes
     // every mutable per-descriptor field relevant to the admission operation.
-    fn snap(q:&BufferedStdio)->(Accounting,u64,bool,Option<Error>,Vec<(u64,String)>,Vec<(u64,Owner,String)>,Vec<(u64,Owner,Result<(),Error>)>,Option<(u64,usize)>) {
+    type Snapshot = (Accounting,u64,bool,Option<Error>,Vec<(u64,String)>,Vec<(u64,Owner,String)>,Vec<(u64,Owner,Result<(),Error>)>,Option<(u64,usize)>);
+    fn snap(q:&BufferedStdio)->Snapshot {
         (q.accounting(),q.next,q.sealed,q.failure,
          q.records.iter().map(|r|(r.id,r.text.clone())).collect(),
          q.pending.iter().map(|p|(p.ticket.id,p.ticket.owner,p.text.clone())).collect(),
