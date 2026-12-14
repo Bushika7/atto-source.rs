@@ -897,3 +897,6 @@ mod abi {
 
 /// Advisory carrier locality ranking; not guest placement.
 pub mod carrier_topology;
+
+/// Trusted host-only CPU execution credit prototype.
+pub mod execution_credit_broker;
