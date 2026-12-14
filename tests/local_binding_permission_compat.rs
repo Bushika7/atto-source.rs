@@ -32,7 +32,7 @@ fn const_sigil_is_exact_existing_const_admission() {
         ("bool @x = true; if x then return 42; fi return 0;", "const bool x = true; if x then return 42; fi return 0;"),
         ("@x = n; return x;", "const x = n; return x;"),
     ] {
-        let source = |body| format!("pub fnc main(int n): int {{ {body} }}");
+        let source = |body| format!("fnc pick(int n): int {{ {body} }} pub fnc main(): int {{ return pick(42); }}");
         let actual = compile(&source(short)).unwrap_or_else(|e| panic!("{short}: {e:?}"));
         let expected = compile(&source(full)).unwrap_or_else(|e| panic!("{full}: {e:?}"));
         assert_eq!(actual, expected, "{short}");
