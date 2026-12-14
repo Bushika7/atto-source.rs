@@ -165,7 +165,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
         if c == '\0' {
             return Err(Diagnostic::new(pos, "E_NUL", "NUL characters are not allowed in source"));
         }
-        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+        if matches!(c, ' ' | '\t' | '\r' | '\n' | '\u{b}' | '\u{c}') {
             bump!();
             continue;
         }
@@ -225,7 +225,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
             // Mandatory separator for complete Atto keyword suffixes.
             // Keep != and exact !eq comparison token boundaries unchanged.
             if matches!(s.as_str(), "trap" | "throw" | "raise" | "panic" | "copy"
-                | "take" | "borrow" | "share" | "pin" | "drop" | "pipe" | "rpipe" | "stop" | "expand")
+                | "take" | "borrow" | "share" | "mut" | "pin" | "drop" | "pipe" | "rpipe" | "stop" | "expand")
                 && chars.get(i) == Some(&'!')
                 && chars.get(i + 1) != Some(&'=')
                 && !(chars.get(i + 1) == Some(&'e') && chars.get(i + 2) == Some(&'q')
@@ -236,6 +236,18 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                     return Err(Diagnostic::new(pos, "E_BANG_KEYWORD_WHITESPACE",
                         "whitespace required after bang keyword"));
                 }
+            }
+            // mut! is an exact spelling alias of the existing reserved mut
+            // qualifier. The separator guard above validates the single bang
+            // first. Emit the same token so every existing mutable binding,
+            // formal, receiver and borrow path uses its original checker/IR.
+            // Do not eat !=, !eq or a separated logical-not operator.
+            if s == "mut" && chars.get(i) == Some(&'!')
+                && chars.get(i + 1) != Some(&'=')
+                && !(chars.get(i + 1) == Some(&'e') && chars.get(i + 2) == Some(&'q')
+                    && chars.get(i + 3).map_or(true, |c| !c.is_alphanumeric() && *c != '_'))
+            {
+                bump!();
             }
             // Exception-control bangs are contiguous contextual spellings.
             // Keep !eq and != intact; do not consume whitespace or alter
