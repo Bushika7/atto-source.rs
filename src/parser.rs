@@ -1966,7 +1966,21 @@ impl Parser {
         let start = self.pos();
         self.eat_word("pub");
         let is_pure = self.eat_word("pure");
-        let is_suspending = self.eat_word("susp") || self.eat_word("suspends");
+        // Explicit negative suspension color, restricted to named fnc/routine
+        // headers in this pilot. Do not globally reserve these identifiers.
+        let positive = |w: Option<&str>| matches!(w, Some("susp" | "suspends"));
+        let negative = |w: Option<&str>| matches!(w, Some("nos" | "nosusp"));
+        let first = self.word_at(0);
+        let is_suspending = positive(first);
+        let explicit_negative = negative(first) &&
+            (matches!(self.word_at(1), Some("fnc" | "routine")) ||
+             positive(self.word_at(1)) || negative(self.word_at(1)));
+        if is_suspending || explicit_negative {
+            self.advance();
+            if positive(self.word_at(0)) || negative(self.word_at(0)) {
+                return Err(Diagnostic::new(self.pos(), "E_DUPLICATE_EFFECT",
+                    "suspension color must occur once; positive and negative markers cannot be combined"));
+            }
         if self.is_word("private") {
             return Err(unsupported(self.pos(), "'private' visibility"));
         }
@@ -2638,6 +2652,11 @@ impl Parser {
         }
     }
 
+    fn at_cleanup_registration_stage(&self) -> bool {
+        *self.peek() == Tok::PipeGt && matches!(self.word_at(1), Some("defer" | "recover"))
+            && *self.peek_at(2) == Tok::Pipe
+    }
+
     fn parse_stmt(&mut self) -> R<Stmt> {
         let pos = self.pos();
         // The lexer retains single-character carets and questions for XOR
@@ -2976,7 +2995,28 @@ impl Parser {
                         });
                     }
                 }
-                let e = self.parse_expr()?;
+                let e = self.parse_expr_with_cleanup_boundary(true)?;
+                if self.at_cleanup_registration_stage() {
+                    self.advance(); // |>
+                    let defer = self.eat_word("defer");
+                    if !defer { self.expect_word("recover")?; }
+                    let params = self.parse_cleanup_factory_params()?;
+                    self.expect(Tok::Arrow, "'->' after the cleanup factory parameters")?;
+                    let args = vec![e];
+                    let stmt = if defer {
+                        let body = self.parse_nullary_cleanup_body()?;
+                        Stmt::Defer { params, body, args, pos }
+                    } else {
+                        let (err, cursor, body) = self.parse_recovery_handler(&params)?;
+                        Stmt::Recover { params, err, cursor, body, args, pos }
+                    };
+                    // Registration is terminal, not a value or a stage result.
+                    if matches!(self.peek(), Tok::PipeGt | Tok::PipeLt | Tok::Assign) {
+                        return Err(self.expected("end of cleanup registration"));
+                    }
+                    self.terminator()?;
+                    return Ok(stmt);
+                }
                 // Compound addition uses the existing checked binary addition.
                 // Restrict it to locals: field/index targets need once-only lvalue lowering.
                 if *self.peek() == Tok::PlusAssign {
@@ -3917,11 +3957,17 @@ impl Parser {
     }
 
     pub fn parse_expr(&mut self) -> R<Expr> {
+        self.parse_expr_with_cleanup_boundary(false)
+    }
+
+    // Only the outer expression-statement parser may stop before an
+    // input-first registration. Nested expressions retain normal grammar.
+    fn parse_expr_with_cleanup_boundary(&mut self, cleanup: bool) -> R<Expr> {
         self.enter()?;
         let saved = self.cond;
         self.cond = 0;
         let r = (|| -> R<Expr> {
-            let mut expr = self.parse_ternary()?;
+            let mut expr = self.parse_ternary_with_cleanup_boundary(cleanup)?;
             let mut links = 0u32;
             loop {
                 let pos = self.pos();
@@ -3949,6 +3995,10 @@ impl Parser {
     }
 
     fn parse_ternary(&mut self) -> R<Expr> {
+        self.parse_ternary_with_cleanup_boundary(false)
+    }
+
+    fn parse_ternary_with_cleanup_boundary(&mut self, cleanup: bool) -> R<Expr> {
         let mut c = self.parse_logical_or()?;
         // Functional pipeline: value |> f |> g(extra) lowers to g(f(value), extra).
         // Only ordinary named functions are admitted: no computed callees,
@@ -3956,6 +4006,7 @@ impl Parser {
         // order and leaves arity/type checking to the existing call checker.
         let mut links = 0;
         while *self.peek() == Tok::PipeGt {
+            if cleanup && self.at_cleanup_registration_stage() { break; }
             let pos = self.pos();
             self.advance();
             // Preserve the historical explicit ready-value pipeline spelling.
