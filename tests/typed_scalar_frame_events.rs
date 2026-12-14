@@ -39,10 +39,12 @@ fn refuses_missing_effect_or_redefinition_evidence(){
  }
 }
 #[test]
-fn scalar_await_is_rejected_by_current_checker(){
+fn explicit_ready_integer_await_requires_suspension_and_has_no_scalar_frame_evidence(){
  let src="pub susp fnc main(): int {val x=3;return await x;}";
- assert!(compile(src).is_err(),"ordinary integer must not be promoted to a suspension operand");
- assert!(compile_with_scalar_frame_events(src).is_err(),"invalid program cannot produce a frame graph");
+ assert!(compile(src).is_ok(),"current ReadyInt path is an explicit cooperative turn");
+ assert_eq!(compile_with_scalar_frame_events(src).unwrap_err().code,"E_FRAME_EVENTS");
+ assert!(compile("pub fnc main(): int {return await 42;}").is_err());
+ assert!(compile("pub susp fnc main(): int {await true;return 42;}").is_err());
 }
 fn input(g:&FrameGraph,cap:u64)->String{
  let mut s=format!("1\n{} {} {} 8\n",g.cells.len(),g.events.len(),cap);
