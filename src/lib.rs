@@ -733,7 +733,12 @@ fn compile_prelexed_mode(mut tokens: Vec<lexer::Token>, logical_path: Option<&st
             lexer::Tok::RBrace => braces = braces.saturating_sub(1),
             lexer::Tok::Ident(word) if braces == 0 => {
                 let next = toks.get(i + 1).map(|token| &token.tok);
-                if word == "declare" || word == "mtd" ||
+                // Inline mtd receive occurs at brace depth zero in an
+                // end-delimited actor, but is not an attached receiver.
+                // The production actor member parser authenticates its owner.
+                let attached_mtd = word == "mtd" && !matches!(next,
+                    Some(lexer::Tok::Ident(name)) if name == "receive");
+                if word == "declare" || attached_mtd ||
                     (word == "use" && matches!(next,
                         Some(lexer::Tok::Ident(name)) if name == "namespace")) {
                     target = true;
