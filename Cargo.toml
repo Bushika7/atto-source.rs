@@ -453,3 +453,7 @@ path = "tests/physical_retirement_observer_race_v1.rs"
 [[test]]
 name = "buffered_stdio_terminal_drain"
 path = "tests/buffered_stdio_terminal_drain.rs"
+
+[[test]]
+name = "incremental_build"
+path = "tests/incremental_build.rs"

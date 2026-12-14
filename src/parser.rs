@@ -733,6 +733,12 @@ impl Parser {
                 ));
             }
             decls += 1;
+            // Only the visibility pass can manufacture this marker. Consume it
+            // at the root declaration boundary, never in a class or callable.
+            if *self.peek() == Tok::CheckedFileExport {
+                self.advance();
+                continue;
+            }
             let public = self.is_word("pub");
             let at = usize::from(public);
             let start = self.pos();
