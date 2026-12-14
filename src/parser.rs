@@ -1969,6 +1969,10 @@ impl Parser {
         self.eat_word("pub");
         let is_pure = self.eat_word("pure");
         let is_suspending = self.eat_word("susp") || self.eat_word("suspends");
+        if is_suspending && matches!(self.word_at(0), Some("susp" | "suspends")) {
+            return Err(Diagnostic::new(self.pos(), "E_DUPLICATE_EFFECT",
+                "duplicate suspension effect marker"));
+        }
         if self.is_word("private") {
             return Err(unsupported(self.pos(), "'private' visibility"));
         }
