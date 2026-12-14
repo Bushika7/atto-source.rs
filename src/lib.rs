@@ -157,6 +157,8 @@ pub mod buffered_stdio;
 pub mod stdio_scheduler;
 /// Owner-lane stdin descriptor lease; not guest lowering.
 pub mod stdin_lease_host;
+/// Owner-lane bounded byte framing; not guest lowering.
+pub mod stdin_byte_framer;
 mod static_stdio_display;
 pub mod hosted_dual_stdio_v1;
 pub mod runtime_parking_effects;
