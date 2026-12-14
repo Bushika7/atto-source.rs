@@ -31,3 +31,33 @@ fn end_style_rejects_missing_end_and_ambiguous_delimiters() {
     assert_eq!(compile("pub fnc main() -> int :: let int x = 3, x + 2, end")
         .unwrap_err().code, "E_SYNTAX");
 }
+
+#[test]
+fn suspension_aliases_preserve_static_effect_and_bytes() {
+  let reference = compile("pub suspends fnc main(): int { return 42; }").unwrap();
+  for marker in ["susp", "suspends", "⧖", "∂"] {
+    let source = format!("pub {marker} fnc main(): int {{ return 42; }}");
+    assert_eq!(compile(&source).unwrap(), reference, "{marker}");
+    let unmarked = format!("pub {marker} fnc ready(): int {{ return 42; }} pub fnc main(): int {{ return ready(); }}");
+    assert!(matches!(compile(&unmarked).unwrap_err().code, "E_SUSPEND" | "E_EFFECT"), "{marker}");
+    let duplicate = format!("pub {marker} ⧖ fnc main(): int {{ return 42; }}");
+    assert!(compile(&duplicate).is_err(), "{marker}");
+  }
+  assert!(compile("pub ▽ fnc main(): int { return 42; }").is_err());
+  assert!(compile("pub # fnc main(): int { return 42; }").is_err());
+}
+
+#[test]
+fn brace_conditional_and_legacy_keyword_terminator_boundaries() {
+  for src in [
+    "pub fnc main(): int { if false { return 41; } return 42; }",
+    "pub fnc main(): int { if false { return 41; } fi return 42; }",
+    "pub fnc main(): int { if false then return 41; fi return 42; }",
+    "pub fnc main(): int { if true then if false { return 41; } fi return 42; }",
+    "pub fnc main(): int { if false then if false { return 41; } else return 42; fi return 42; }",
+  ] {
+    assert!(compile(src).is_ok(), "{src}: {:?}", compile(src).err());
+  }
+  assert!(compile("pub fnc main(): int { if true then return 42; }").is_err());
+  assert!(compile("pub fnc main(): int { if true { return 42; } else { return 41; }").is_err());
+}
