@@ -2935,6 +2935,10 @@ impl Parser {
             Some("do") if self.word_at(1) == Some("maybe") => {
                 Err(unsupported(pos, "'do maybe' value matching"))
             }
+            // A bare select statement discards the produced Future. Do not
+            // let this fall through to the generic unsupported-expression path.
+            Some("select") => Err(Diagnostic::new(pos, "E_SELECT_UNUSED",
+                "unused select Future; bind it, explicitly await it, or use supervised do select")),
             Some("do") if self.word_at(1) == Some("select") => {
                 Err(unsupported(pos, "supervised detached 'do select' (legacy lexical block retired)"))
             }
