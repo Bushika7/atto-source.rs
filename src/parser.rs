@@ -233,6 +233,25 @@ pub(crate) const APPLY_TUPLE_LITERAL_NAME: &str = "$atto_apply_tuple_literal";
 // Alternating static string labels and expression operands; consumed only by checked callable lowering.
 pub(crate) const APPLY_RECORD_LITERAL_NAME: &str = "$atto_apply_record_literal";
 
+// Shared with Tuple preprocessing: the token boundary rule must never
+// disagree about which commas belong to a grouped bare invocation.
+// Signed operands are handled by the separate receiver-aware follow-up.
+// Do not intercept ordinary numeric member arithmetic in this slice.
+pub(crate) fn bare_call_operand_start(tokens: &[Token]) -> bool {
+    let [member, first, ..] = tokens else { return false; };
+    if first.pos.line != member.pos.line
+        || first.pos.col <= member.pos.col.saturating_add(4) {
+        return false;
+    }
+    match &first.tok {
+        Tok::Int(_) | Tok::Float(_) | Tok::Str(_) | Tok::Duration(_) => true,
+        Tok::Ident(n) => matches!(n.as_str(), "true" | "false" | "new" | "self" |
+            "borrow" | "copy" | "take" | "share" | "freeze" | "weak" | "pin" | "drop" | "mut")
+            || (!is_reserved(n) && !matches!(n.as_str(), "ashr" | "eq" | "neq" | "is" | "as" | "matches" | "and" | "or")),
+        _ => false,
+    }
+}
+
 pub fn is_reserved(name: &str) -> bool {
     RESERVED.contains(&name)
 }
@@ -2698,7 +2717,8 @@ impl Parser {
                 self.expect(Tok::Lt, "'<' after select")?;
                 self.expect_word("void")?;
                 self.expect(Tok::Gt, "'>' after void")?;
-                self.expect(Tok::LBrace, "'{' after select")?;
+                let braced = self.eat(&Tok::LBrace);
+                if !braced { self.expect_word("over")?; }
                 self.expect_word("default")?;
                 self.expect(Tok::Colon, "':' after default")?;
                 self.expect(Tok::Arrow, "'->' before default body")?;
@@ -2725,7 +2745,8 @@ impl Parser {
                         return Err(unsupported(e.pos, "ready void select requires closed scalar or stdio effects"));
                     }
                 }
-                self.expect(Tok::RBrace, "'}' after sole default arm")?;
+                if braced { self.expect(Tok::RBrace, "'}' after sole default arm")?; }
+                else { self.expect_word("end")?; }
                 self.terminator()?;
                 Ok(Stmt::Block(body))
             }
@@ -3875,19 +3896,8 @@ impl Parser {
             || self.word_at(2) != Some("call") {
             return self.parse_expr();
         }
-        let Some(member) = self.toks.get(self.i + 2) else { return self.parse_expr(); };
-        let Some(first) = self.toks.get(self.i + 3) else { return self.parse_expr(); };
-        // Only unambiguous ordinary operand starters. Infix keywords,
-        // ambiguous prefix operators and lambda bars retain existing syntax.
-        let starts = match &first.tok {
-            Tok::Int(_) | Tok::Float(_) | Tok::Str(_) | Tok::Duration(_) => true,
-            Tok::Ident(n) => matches!(n.as_str(), "true" | "false" | "new" | "self" |
-                "borrow" | "copy" | "take" | "share" | "freeze" | "weak" | "pin" | "drop" | "mut")
-                || (!is_reserved(n) && !matches!(n.as_str(), "ashr" | "eq" | "neq" | "is" | "as" | "matches" | "and" | "or")),
-            _ => false,
-        };
-        if !starts || first.pos.line != member.pos.line
-            || first.pos.col <= member.pos.col.saturating_add(4) {
+        let member = &self.toks[self.i + 2];
+        if !bare_call_operand_start(&self.toks[self.i + 2..]) {
             return self.parse_expr();
         }
         let line = member.pos.line;
@@ -4498,7 +4508,8 @@ impl Parser {
                     return Err(Diagnostic::new(pos, "E_UNSUPPORTED", "ready select supports only int or bool"));
                 }
                 self.expect(Tok::Gt, "'>' after select result type")?;
-                self.expect(Tok::LBrace, "'{' after select")?;
+                let braced = self.eat(&Tok::LBrace);
+                if !braced { self.expect_word("over")?; }
                 self.expect_word("default")?;
                 self.expect(Tok::Colon, "':' after default")?;
                 self.expect(Tok::Arrow, "'->' before default value")?;
@@ -4518,7 +4529,8 @@ impl Parser {
                 if !closed(&value, 0) {
                     return Err(Diagnostic::new(value.pos, "E_UNSUPPORTED", "ready select requires a closed scalar expression"));
                 }
-                self.expect(Tok::RBrace, "'}' after sole default value")?;
+                if braced { self.expect(Tok::RBrace, "'}' after sole default value")?; }
+                else { self.expect_word("end")?; }
                 // Static ascription is not a conversion. The ordinary checker
                 // enforces the arm result even when the caller discards it.
                 if matches!((&value.kind, ty), (ExprKind::Int(Some(_)), Type::Int) | (ExprKind::Bool(_), Type::Bool)) {
