@@ -17,6 +17,8 @@ pub mod perf_probe_registry;
 pub mod browser_http_abi_v1;
 /// Versioned actor-owned scalar snapshot codec groundwork, not durable runtime.
 pub mod actor_persistence;
+// Host-only bounded checkpoint schema/codec; no guest runtime admission.
+pub mod actor_bounded_checkpoint_v2;
 /// Bounded 32-bit actor slab heap (Offset32/Handle32), C++/wasm32 parity.
 pub mod actor_slab_heap;
 /// Trusted synchronized host temporal slab adapter; not guest lowering.
