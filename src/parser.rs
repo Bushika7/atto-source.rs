@@ -4526,6 +4526,81 @@ impl Parser {
         Ok(args)
     }
 
+    // The static-callable lowering already recognizes private Tuple/Record
+    // operand markers. Recover only that existing immediate apply syntax.
+    // Ordinary parenthesized values and methods retain the usual parser.
+    fn apply_tuple_operand_ahead(&self) -> bool {
+        if *self.peek() != Tok::LParen || *self.peek_at(1) != Tok::LParen {
+            return false;
+        }
+        if *self.peek_at(2) == Tok::RParen { return true; }
+        let mut stack = vec![Tok::RParen];
+        for token in self.toks.iter().skip(self.i + 2) {
+            match &token.tok {
+                Tok::LParen => stack.push(Tok::RParen),
+                Tok::LBracket => stack.push(Tok::RBracket),
+                Tok::LBrace => stack.push(Tok::RBrace),
+                Tok::RParen | Tok::RBracket | Tok::RBrace => {
+                    if stack.pop().as_ref() != Some(&token.tok) || stack.is_empty() {
+                        return false;
+                    }
+                }
+                Tok::Comma if stack.len() == 1 => return true,
+                Tok::Eof => return false,
+                _ => {}
+            }
+            if stack.len() > MAX_PARAMS { return false; }
+        }
+        false
+    }
+
+    fn parse_immediate_apply_args(&mut self) -> R<Vec<Expr>> {
+        let tuple = self.apply_tuple_operand_ahead();
+        let record = *self.peek_at(1) == Tok::LBrace;
+        if !tuple && !record { return self.parse_args(); }
+        self.expect(Tok::LParen, "'(' after apply")?;
+        let pos = self.pos();
+        let (open, close, marker) = if tuple {
+            (Tok::LParen, Tok::RParen, APPLY_TUPLE_LITERAL_NAME)
+        } else {
+            (Tok::LBrace, Tok::RBrace, APPLY_RECORD_LITERAL_NAME)
+        };
+        self.expect(open, "immediate apply product")?;
+        let mut fields = Vec::new();
+        let mut count = 0;
+        while self.peek() != &close {
+            if count >= MAX_PARAMS {
+                return Err(Diagnostic::new(self.pos(), "E_SOURCE_LIMIT", "too many apply product elements"));
+            }
+            if record {
+                let (label, label_pos) = self.ident("a Record apply field label")?;
+                if *self.peek() == Tok::Colon {
+                    let colon = self.advance();
+                    if *self.peek() == Tok::Assign {
+                        // Preserve the existing historical Record-field := spelling
+                        // only when contiguous; never turn separated tokens into it.
+                        if self.pos().line != colon.pos.line || self.pos().col != colon.pos.col + 1 {
+                            return Err(self.expected("an adjacent '=' or field expression"));
+                        }
+                        self.advance();
+                    }
+                } else {
+                    self.expect(Tok::Assign, "':' or '=' after Record field label")?;
+                }
+                fields.push(Expr { kind: ExprKind::Str(label), pos: label_pos });
+            }
+            fields.push(self.parse_expr()?);
+            count += 1;
+            if !self.eat(&Tok::Comma) { break; }
+        }
+        self.expect(close, "closing immediate apply product")?;
+        if *self.peek() == Tok::Comma {
+            return Err(Diagnostic::new(self.pos(), "E_ARITY", "apply expects exactly one fixed Product"));
+        }
+        self.expect(Tok::RParen, "')' to close apply")?;
+        Ok(vec![Expr { kind: ExprKind::Call(marker.into(), fields), pos }])
+    }
+
     fn parse_postfix(&mut self) -> R<Expr> {
         let mut chain = 0u32;
         let r = self.parse_postfix_chain(&mut chain);
@@ -4608,7 +4683,7 @@ impl Parser {
                     self.grow(1)?;
                     *chain += 1;
                     if *self.peek() == Tok::LParen {
-                        let args = self.parse_args()?;
+                        let args = if member == "apply" { self.parse_immediate_apply_args()? } else { self.parse_args()? };
                         e = Expr {
                             kind: ExprKind::MethodCall(Box::new(e), member, args),
                             pos: dot,
