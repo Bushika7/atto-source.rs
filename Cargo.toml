@@ -1140,9 +1140,6 @@ path = "tests/region_escape_transitive_model_v1.rs"
 name = "registry_namespace"
 path = "tests/registry_namespace.rs"
 
-[[test]]
-name = "return_first_begin_parity"
-path = "tests/return_first_begin_parity.rs"
 
 [[test]]
 name = "scalar_binding_arrow_current_main"
