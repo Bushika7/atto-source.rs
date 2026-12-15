@@ -128,6 +128,8 @@ pub mod sha256;
 /// Canonical cache-key envelope only; no artifact reuse authority.
 pub mod compiler_cache_key;
 pub mod incremental;
+// Existing bounded metadata publication substrate used by incremental compilation.
+pub mod left_right_metadata;
 /// Fail-closed monomorphic scalar Any specialization; no dynamic Any ABI.
 pub mod any_type_lower;
 /// Source-local scalar products use the checked class/constructor guest ABI.
