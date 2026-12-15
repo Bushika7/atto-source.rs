@@ -375,3 +375,77 @@ fn held_select_two_descriptor_loser_retirement(){
         assert!(g.quiescent());assert_eq!(g.open(),Err(Error::Revoked));
     }
 }
+
+#[test]
+fn pair_selection_commit(){
+    use stdin_descriptor_broker::{StdinStreamContinuation as G,StreamNext,ResumeRead};
+    for reverse in [false,true]{for loser_retired in [false,true]{for outcome in 0..4{
+        let mut a=G::new(8,16).unwrap();let mut b=G::new(8,16).unwrap();
+        let al=a.open().unwrap();let bl=b.open().unwrap();
+        let ao=a.reserve_next(al).unwrap();let bo=b.reserve_next(bl).unwrap();
+        let (w,wt,l,lt,ll)=if reverse{(&mut b,bo,&mut a,ao,al)}else{(&mut a,ao,&mut b,bo,bl)};
+        let wp=ticket(w.drive().unwrap());let lp=ticket(l.drive().unwrap());
+        assert_eq!(G::commit_pair(w,wt,l,lt),ResumeRead::Waiting);
+        w.complete_chunk(wp,Ok(Some(b"win\n"))).unwrap();assert_eq!(w.drive(),Ok(Drive::Published));
+        let bytes=match outcome{0=>Ok(Some(&b"lose\n"[..])),1=>Ok(None),2=>Err(()),_=>Ok(Some(&b"\xff\n"[..]))};
+        l.complete_chunk(lp,bytes).unwrap();if outcome!=2{assert_eq!(l.drive(),Ok(Drive::Published));}
+        assert_eq!(G::commit_pair(w,wt,l,lt),ResumeRead::Waiting);
+        assert!(w.retire(wt));if loser_retired{assert!(l.retire(lt));}
+        assert_eq!(G::commit_pair(w,wt,l,wt),ResumeRead::Stale);assert_eq!(w.wake_token(),Some(wt));
+        assert_eq!(G::commit_pair(w,wt,l,lt),ResumeRead::Ready(Ok(Read::Record("win".into()))));
+        assert_eq!(G::commit_pair(w,wt,l,lt),ResumeRead::Stale);
+        assert_eq!(l.dispatch(lt),ResumeRead::Stale);
+        if !loser_retired{assert_eq!(l.reserve_next(ll),Err(Error::ReadBusy));assert!(l.retire(lt));}
+        let n=l.reserve_next(ll).unwrap();assert_ne!(n,lt);assert!(l.retire(n));assert_eq!(l.wake_token(),Some(n));
+        assert_eq!(l.dispatch(n),ResumeRead::Ready(match outcome{0=>Ok(Read::Record("lose".into())),1=>Ok(Read::Eof),2=>Err(Error::SourceFailure),_=>Err(Error::InvalidRecord)}));
+        w.revoke().unwrap();l.revoke().unwrap();assert!(w.quiescent()&&l.quiescent());
+    }}}
+    let mut a=G::new(8,8).unwrap();let mut b=G::new(8,8).unwrap();
+    let al=a.open().unwrap();let bl=b.open().unwrap();let ao=a.reserve_next(al).unwrap();
+    let StreamNext::Suspended(bo)=b.next(bl).unwrap() else{panic!("pending")};
+    let p=ticket(a.drive().unwrap());a.complete_chunk(p,Ok(Some(b"x\n"))).unwrap();assert_eq!(a.drive(),Ok(Drive::Published));assert!(a.retire(ao));
+    assert_eq!(G::commit_pair(&mut a,ao,&mut b,bo),ResumeRead::Stale);assert_eq!(a.wake_token(),Some(ao));
+    assert!(b.abandon(bo)&&b.retire(bo));let fresh=b.reserve_next(bl).unwrap();
+    assert_eq!(G::commit_pair(&mut a,ao,&mut b,bo),ResumeRead::Stale);
+    assert_eq!(G::commit_pair(&mut a,ao,&mut b,fresh),ResumeRead::Ready(Ok(Read::Record("x".into()))));
+    assert!(b.retire(fresh));a.revoke().unwrap();b.revoke().unwrap();assert!(a.quiescent()&&b.quiescent());
+}
+
+#[test]
+fn shared_descriptor_gate(){
+    use stdin_descriptor_broker::{StdinStreamContinuation as G,StreamNext,ResumeRead};
+    for retire_first in [false,true]{
+        let mut g=G::new(8,16).unwrap();let a=g.begin_read().unwrap();
+        assert_eq!(g.open(),Err(Error::ReadBusy));assert_eq!(g.begin_read(),Err(Error::ReadBusy));
+        let physical=ticket(g.drive().unwrap());
+        if retire_first{assert!(g.retire(a));}
+        assert!(g.abandon(a));assert_eq!(g.dispatch(a),ResumeRead::Stale);
+        if !retire_first{assert_eq!(g.open(),Err(Error::ReadBusy));assert!(g.retire(a));}
+        let s=g.open().unwrap();assert_eq!(g.begin_read(),Err(Error::ConsumerBusy));
+        let b=g.reserve_next(s).unwrap();assert_ne!(b,a);
+        assert_eq!(g.drive(),Ok(Drive::Idle));assert!(!g.retire(a));
+        g.complete_chunk(physical,Ok(Some(b"a\nb\nc\n"))).unwrap();
+        assert_eq!(g.drive(),Ok(Drive::Published));assert!(g.retire(b));
+        assert_eq!(g.dispatch(b),ResumeRead::Ready(Ok(Read::Record("a".into()))));
+        assert_eq!(g.begin_read(),Err(Error::ConsumerBusy));assert!(g.close(s));
+        let c=g.begin_read().unwrap();assert!(g.retire(c));assert_eq!(g.drive(),Ok(Drive::Published));
+        assert_eq!(g.dispatch(c),ResumeRead::Ready(Ok(Read::Record("b".into()))));
+        let t=g.open().unwrap();let StreamNext::Suspended(d)=g.next(t).unwrap() else{panic!("pending")};
+        assert!(g.retire(d));assert_eq!(g.drive(),Ok(Drive::Published));
+        assert_eq!(g.dispatch(d),ResumeRead::Ready(Ok(Read::Record("c".into()))));assert!(g.close(t));
+        let e=g.reserve_read().unwrap();assert!(g.retire(e));
+        let q=ticket(g.drive().unwrap());g.complete_chunk(q,Ok(None)).unwrap();assert_eq!(g.drive(),Ok(Drive::Published));
+        assert_eq!(g.dispatch(e),ResumeRead::Ready(Ok(Read::Eof)));
+        let f=g.begin_read().unwrap();assert!(g.retire(f));assert_eq!(g.dispatch(f),ResumeRead::Ready(Ok(Read::Eof)));
+        g.revoke().unwrap();assert!(g.quiescent());
+    }
+    let mut a=G::new(8,8).unwrap();let mut b=G::new(8,8).unwrap();
+    let x=a.reserve_read().unwrap();let y=b.reserve_read().unwrap();
+    let ap=ticket(a.drive().unwrap());let bp=ticket(b.drive().unwrap());
+    a.complete_chunk(ap,Ok(Some(b"x\n"))).unwrap();assert_eq!(a.drive(),Ok(Drive::Published));assert!(a.retire(x));
+    b.complete_chunk(bp,Ok(Some(b"y\n"))).unwrap();assert_eq!(b.drive(),Ok(Drive::Published));
+    assert_eq!(G::commit_pair(&mut a,x,&mut b,y),ResumeRead::Ready(Ok(Read::Record("x".into()))));
+    assert_eq!(b.open(),Err(Error::ReadBusy));assert!(b.retire(y));let s=b.open().unwrap();
+    let z=b.reserve_next(s).unwrap();assert!(b.retire(z));assert_eq!(b.dispatch(z),ResumeRead::Ready(Ok(Read::Record("y".into()))));
+    assert!(b.close(s));a.revoke().unwrap();b.revoke().unwrap();assert!(a.quiescent()&&b.quiescent());
+}
