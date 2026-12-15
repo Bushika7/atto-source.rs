@@ -190,3 +190,8 @@ mod tests {
         println!("320 combinations of independent quorum and participant preparation subsets");
     }
 }
+
+#[cfg(test)]
+mod durable_composition;
+
+pub mod signed_prepare;
