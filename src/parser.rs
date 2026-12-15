@@ -2843,28 +2843,15 @@ impl Parser {
                 Err(unsupported(pos, "'do maybe' value matching"))
             }
             Some("do") if self.word_at(1) == Some("select") => {
-                self.advance();
-                self.advance();
-                if matches!(self.word_at(0), Some("first" | "fair" | "random")) {
-                    self.advance();
-                }
-                let braced = self.eat(&Tok::LBrace);
-                if !braced && !self.eat_word("over") {
-                    return Err(unsupported(pos, "'do select' outside default-only procedural form"));
-                }
-                if !self.eat_word("default") {
-                    return Err(unsupported(pos, "'do select' event arms"));
-                }
-                self.expect(Tok::Colon, "':' after default")?;
-                self.eat(&Tok::Arrow);
-                let body = self.parse_block()?;
-                if braced {
-                    self.expect(Tok::RBrace, "'}' after sole default arm")?;
-                } else {
-                    self.expect_word("end")?;
-                }
-                self.eat(&Tok::Semi);
-                Ok(Stmt::Block(body))
+                Err(unsupported(pos, "supervised detached 'do select' (legacy lexical block retired)"))
+            }
+            Some("do") if self.word_at(1) == Some("nb") && (self.word_at(2) == Some("select")
+                || (*self.peek_at(2) == Tok::Minus && self.word_at(3) == Some("select"))) => {
+                Err(Diagnostic::new(pos, "E_SELECT_RETIRED", "'do nb select' is retired; use 'do select'"))
+            }
+            Some("nb") if self.word_at(1) == Some("select")
+                || (*self.peek_at(1) == Tok::Minus && self.word_at(2) == Some("select")) => {
+                Err(Diagnostic::new(pos, "E_SELECT_RETIRED", "'nb select' is retired; use 'select' or 'await select'"))
             }
             Some("do") if matches!(self.word_at(1), Some("switch" | "nb")) => {
                 Err(unsupported(pos, &format!("'do {}'", self.word_at(1).unwrap())))
@@ -4237,30 +4224,46 @@ impl Parser {
                 self.advance();
                 return Ok(Expr { kind: self.parse_susp_lambda()?, pos });
             }
-            // A sole-default literal has no registration, observable arm effect,
-            // owned payload, or pending completion. Explicit await is therefore
-            // equivalent to the checked scalar itself, with no Future allocation.
-            // Do not admit general event arms or erase arbitrary expressions.
+            // A sole-default closed scalar has no registration, capture,
+            // owned payload or pending completion. Inline only the checked
+            // scalar expression; never erase a potentially trapping operation.
             Tok::Ident(s) if s == "await" && self.in_suspending
                 && self.word_at(1) == Some("select") => {
                 self.advance();
                 self.advance();
                 self.expect(Tok::Lt, "'<' after select")?;
-                if self.parse_type()? != Type::Int {
-                    return Err(Diagnostic::new(pos, "E_UNSUPPORTED", "ready select supports only int"));
+                let ty = self.parse_type()?;
+                if !matches!(ty, Type::Int | Type::Bool) {
+                    return Err(Diagnostic::new(pos, "E_UNSUPPORTED", "ready select supports only int or bool"));
                 }
                 self.expect(Tok::Gt, "'>' after select result type")?;
                 self.expect(Tok::LBrace, "'{' after select")?;
                 self.expect_word("default")?;
                 self.expect(Tok::Colon, "':' after default")?;
                 self.expect(Tok::Arrow, "'->' before default value")?;
-                let value = match self.peek().clone() {
-                    Tok::Int(Some(n)) => { self.advance(); n },
-                    _ => return Err(Diagnostic::new(self.pos(), "E_UNSUPPORTED",
-                        "ready select requires one nonnegative int literal; other arms are not lowered")),
-                };
+                let value = self.parse_expr()?;
+                // Limit this profile to closed scalar expressions with no calls,
+                // ownership operations, suspension, or captures. Bound the
+                // independent structural walk as well as the parser itself.
+                fn closed(e: &Expr, depth: usize) -> bool {
+                    if depth > 64 { return false; }
+                    match &e.kind {
+                        ExprKind::Int(_) | ExprKind::Bool(_) => true,
+                        ExprKind::Unary(_, a) => closed(a, depth + 1),
+                        ExprKind::Binary(_, a, b) => closed(a, depth + 1) && closed(b, depth + 1),
+                        _ => false,
+                    }
+                }
+                if !closed(&value, 0) {
+                    return Err(Diagnostic::new(value.pos, "E_UNSUPPORTED", "ready select requires a closed scalar expression"));
+                }
                 self.expect(Tok::RBrace, "'}' after sole default value")?;
-                return Ok(Expr { kind: ExprKind::Int(Some(value)), pos });
+                // Static ascription is not a conversion. The ordinary checker
+                // enforces the arm result even when the caller discards it.
+                if matches!((&value.kind, ty), (ExprKind::Int(Some(_)), Type::Int) | (ExprKind::Bool(_), Type::Bool)) {
+                    return Ok(Expr { kind: value.kind, pos });
+                }
+                return Ok(Expr { kind: ExprKind::Ascribe(Box::new(value), ty, false), pos });
             }
             Tok::Ident(s) if s == "await" && self.in_suspending => {
                 self.advance();
@@ -4859,6 +4862,11 @@ impl Parser {
                     }
                     self.advance();
                     ExprKind::Spawn(actor)
+                }
+                "nb" if self.word_at(1) == Some("select")
+                    || (*self.peek_at(1) == Tok::Minus && self.word_at(2) == Some("select")) => {
+                    return Err(Diagnostic::new(pos, "E_SELECT_RETIRED",
+                        "'nb select' is retired; use 'select' or 'await select'"))
                 }
                 "await" | "nb" | "super" | "match" | "maybe" | "select" | "readch" | "writech" | "obj" | "arr" | "typeof" => {
                     return Err(unsupported(pos, &format!("'{s}' expressions")))
