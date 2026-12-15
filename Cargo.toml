@@ -546,3 +546,7 @@ path = "tests/browser_project_v1.rs"
 [[test]]
 name = "mut_bang_alias_v1"
 path = "tests/mut_bang_alias_v1.rs"
+
+[[test]]
+name = "bare_callable_root_v1"
+path = "tests/bare_callable_root_v1.rs"
