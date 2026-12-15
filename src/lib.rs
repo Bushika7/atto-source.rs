@@ -7,6 +7,10 @@
 //! rejected with a diagnostic and never produces an artifact. See README.md.
 
 pub mod ast;
+/// Bounded actor DATA transport codec, not guest lowering.
+pub mod actor_adt_data_wire_v1;
+/// Bounded typed-IR application DATA effect closure.
+pub mod actor_send_effect_graph;
 /// Fixed AOT numeric performance probe registry and no-allocation counter reference.
 pub mod perf_probe_registry;
 /// Candidate HTTP async request/resume ABI; no guest imports until verified lowering.
@@ -67,6 +71,8 @@ pub mod diag;
 pub mod lsp_diagnostics;
 pub mod generator_cfg;
 pub mod generator_frame;
+/// Typed stage-plan admission for lazy iterator/stream APIs (no executable ABI).
+pub mod iterator_stream_admission;
 pub mod lexer;
 mod js_scalar;
 pub mod library;
@@ -105,6 +111,7 @@ pub mod control_ref32;
 // Host-only substrates; no guest ownership or physical layout certification.
 pub mod owner_arena;
 pub mod actor_arena;
+pub mod actor_terminal_drain;
 /// Host-only serialized task polling meter; no guest checkpoint lowering.
 pub mod host_cooperation_gate;
 pub mod actor_placement;
@@ -406,6 +413,7 @@ pub fn compile_namespace_file_v2(source: &str) -> Result<Vec<u8>, Diagnostic> {
     let prepared = namespace::prepare_file_v2(source)?;
     let tokens = lexer::lex(&prepared)?;
     reject_unlowered_ensemble_publication(&tokens)?;
+    reject_unlowered_protocol(&tokens)?;
     if let Some(completed) = target_syntax::complete_file_classes_v2(&tokens)? {
         return compile_prelexed_target(completed, None, false);
     }
@@ -417,6 +425,7 @@ pub fn compile_js_namespace_file_v2(source: &str) -> Result<String, Diagnostic> 
     let prepared = namespace::prepare_file_v2(source)?;
     let tokens = lexer::lex(&prepared)?;
     reject_unlowered_ensemble_publication(&tokens)?;
+    reject_unlowered_protocol(&tokens)?;
     if let Some(completed) = target_syntax::complete_file_classes_v2(&tokens)? {
         return String::from_utf8(compile_prelexed_target(completed, None, true)?)
             .map_err(|_| js_scalar::unsupported());
@@ -433,6 +442,7 @@ pub fn compile_verified_strict(source: &str) -> Result<Vec<u8>, Diagnostic> {
     }
     let tokens = lexer::lex(source)?;
     reject_unlowered_ensemble_publication(&tokens)?;
+    reject_unlowered_protocol(&tokens)?;
     if allocation_guarantees::present(&tokens) {
         return Err(Diagnostic::new(pos, "E_VERIFY_UNSUPPORTED", "allocation guarantees use the ordinary checked AOT profile"));
     }
@@ -477,6 +487,7 @@ where F: FnMut(&std::path::Path) -> std::io::Result<String> {
     }
     let lexical = lexer::lex(source)?;
     reject_unlowered_ensemble_publication(&lexical)?;
+    reject_unlowered_protocol(&lexical)?;
     *origin = None;
     if raw_pointer_slot::present(&lexical) {
         return compile_inner(source, Some(logical_path));
@@ -612,6 +623,7 @@ fn reject_unlowered_protocol(tokens: &[lexer::Token]) -> Result<(), Diagnostic> 
     }
     Ok(())
 }
+
 fn compile_inner_mode(source: &str, logical_path: Option<&std::path::Path>, javascript: bool, coverage: bool, capture: Option<&mut Option<check::TProgram>>)
     -> Result<Vec<u8>, Diagnostic> {
     if source.len() > SOURCE_CAP {
@@ -794,6 +806,11 @@ fn compile_prelexed_mode(tokens: Vec<lexer::Token>, logical_path: Option<&std::p
     }
 
     let original_tokens = namespace::normalize(&tokens, logical_path)?;
+    // No executable general iterator/stream ABI on the ordinary browser path.
+    if let Some(candidate) = iterator_stream_admission::inspect(&original_tokens)?.first() {
+        return Err(Diagnostic::new(candidate.pos, "E_UNSUPPORTED_TYPE",
+            "typed Iterable/Iterator/AsyncIterator/Stream protocol recognized, but lazy stages, owned cursors and cancellation-aware guest lowering are not implemented in this browser backend"));
+    }
     // Affine Future-family violations are diagnosed before any lowerer/emitter.
     // Valid candidates still fail closed until typed await/actor runtime exists.
     core_future_ownership::preflight(&original_tokens)?;
@@ -1083,8 +1100,26 @@ fn compile_prelexed_mode(tokens: Vec<lexer::Token>, logical_path: Option<&std::p
     }
     // Only ambiguous mtd tokens may use the ordinary parser first.
     // Explicit target declarations retain every existing admission gate.
+    let parse_selected = |tokens| {
+        let mut parser = parser::Parser::new(tokens);
+        let result = parser.parse_program();
+        for warning in parser.warnings() {
+            eprintln!("{}:{}: warning[{}]: {}", warning.pos.line, warning.pos.col,
+                warning.code, warning.message);
+        }
+        result
+    };
     let ordinary = if target && !explicit_target {
-        parser::Parser::new(toks.clone()).parse_program().ok()
+        let mut candidate = parser::Parser::new(toks.clone());
+        let result = candidate.parse_program().ok();
+        // Do not publish diagnostics from a rejected speculative parse.
+        if result.is_some() {
+            for warning in candidate.warnings() {
+                eprintln!("{}:{}: warning[{}]: {}", warning.pos.line, warning.pos.col,
+                    warning.code, warning.message);
+            }
+        }
+        result
     } else { None };
     let mut program = if let Some(program) = ordinary {
         program
@@ -1097,7 +1132,7 @@ fn compile_prelexed_mode(tokens: Vec<lexer::Token>, logical_path: Option<&std::p
             // Namespace, imports, actor receivers and mutable-self are gated
             // inside the lowering helper, never silently compiled as classes.
             let lowered = target_syntax::lower_class_receivers(&toks, &headers)?;
-            parser::Parser::new(lowered).parse_program()?
+            parse_selected(lowered)?
         } else if headers.namespace.is_some()
             && headers.imports.is_empty()
             && headers.actors.is_empty()
@@ -1118,7 +1153,7 @@ fn compile_prelexed_mode(tokens: Vec<lexer::Token>, logical_path: Option<&std::p
             let end = toks.iter().position(|t| t.tok == lexer::Tok::Semi)
                 .ok_or_else(|| Diagnostic::new(toks[0].pos, "E_SYNTAX",
                     "unterminated file namespace"))?;
-            parser::Parser::new(toks[end + 1..].to_vec()).parse_program()?
+            parse_selected(toks[end + 1..].to_vec())?
         } else {
             // Actor mtd stays strictly syntax/type preflight only. An ActorRef
             // must never acquire unverified synchronous method dispatch.
@@ -1129,7 +1164,7 @@ fn compile_prelexed_mode(tokens: Vec<lexer::Token>, logical_path: Option<&std::p
                 "namespace-scoped actor declarations and mtd methods are syntax-only, not browser-lowered"));
         }
     } else {
-        parser::Parser::new(toks).parse_program()?
+        parse_selected(toks)?
     };
     // Validate exports against the parsed top-level symbol table, never a
     // lexical occurrence inside a class, nested method or foreign prototype.
@@ -1257,6 +1292,12 @@ mod abi {
         compile_mode(length, 5, 0)
     }
 
+    /// Optional local package profile with an editable .atto.pkg.toml.
+    #[no_mangle]
+    pub extern "C" fn compile_project_package_v1(length: i32) -> i32 {
+        compile_mode(length, 6, 0)
+    }
+
     /// Optional project diagnostics v1: one-based ATP1 file ordinal, or
     /// zero for unknown/unattributed. Reset by every compilation mode.
     #[no_mangle]
@@ -1325,10 +1366,12 @@ mod abi {
             let input: &[u8] = unsafe {
                 std::slice::from_raw_parts(std::ptr::addr_of!(INPUT).cast::<u8>(), length as usize)
             };
-            if mode == 4 || mode == 5 {
-                let result = if mode == 5 {
-                    super::browser_project_v1::compile_request_transitive_located(input)
-                } else { super::browser_project_v1::compile_request_located(input) };
+            if matches!(mode, 4..=6) {
+                let result = match mode {
+                    6 => super::browser_project_v1::compile_package_request(input).map_err(Into::into),
+                    5 => super::browser_project_v1::compile_request_transitive_located(input),
+                    _ => super::browser_project_v1::compile_request_located(input),
+                };
                 return match result {
                     Ok(bytes) => { st.bytes = bytes; 0 }
                     Err(d) => {
@@ -1383,3 +1426,57 @@ pub mod virtual_timer_host;
 
 /// Synchronous host-side owner lease runtime adapter; not guest Wasm lowering.
 pub mod owner_lease_runtime_v1;
+
+pub mod left_right_metadata;
+
+pub mod typed_overflow_wasm_v1;
+
+pub mod hosted_dual_stdio_v1;
+
+pub mod hosted_stdin_match_v1;
+
+pub mod callable_effect_spelling_v1;
+
+/// Opt-in checked wake epoch ABI for a closed, bounded scalar root timer task.
+/// No actor, linked imports, host-backed memory, or specialized emission.
+pub fn compile_checked_task_wakes(source: &str) -> Result<Vec<u8>, Diagnostic> {
+    let deny = || Diagnostic::new(Pos::default(), "E_TASK_WAKE_PROFILE", "closed scalar root timer task required");
+    if source.len() > SOURCE_CAP || source.starts_with('\u{feff}') || source.contains('\0') { return Err(deny()); }
+    let expanded = library::expand(source)?;
+    if expanded != source { return Err(deny()); }
+    let mut typed = None;
+    let _ = compile_inner_mode(&expanded, None, false, false, Some(&mut typed))?;
+    let p = typed.ok_or_else(deny)?;
+    if !p.task_main || p.tasks.len() != 1 || !p.heap || p.strings || !p.data.is_empty()
+        || !p.globals.is_empty() || p.raise_tag || p.catch_depth || p.guest_eh
+        || !p.imports.is_empty() || !p.actors.is_empty() || !p.generators.is_empty()
+        || p.tasks.iter().flat_map(|t| &t.steps).any(|s| matches!(s, check::TTaskStep::Suspend(op) if !matches!(op, check::TSuspend::Sleep(_)))) {
+        return Err(deny());
+    }
+    let bounds = task_turn_bound::from_checked(&p)?;
+    if bounds.iter().any(|b| b.max_typed_node_visits > 1_000_000) { return Err(deny()); }
+    let bytes = wasm::emit_checked_task_wakes(&p);
+    if bytes.len() > wasm::MAX_OUTPUT { return Err(deny()); }
+    Ok(bytes)
+}
+
+
+mod implicit_local_loan_profile;
+/// Opt-in closed readonly class-local loan profile. Actual checked Wasm,
+/// not a host evaluator. Ordinary compile/CLI behavior remains unchanged.
+pub fn compile_implicit_local_loans_v1(source: &str) -> Result<Vec<u8>, Diagnostic> {
+    if source.len() > SOURCE_CAP || source.contains('\0') || source.starts_with('\u{feff}') {
+        return Err(Diagnostic::new(Pos::default(), "E_LOCAL_LOAN_PROFILE", "invalid bounded source"));
+    }
+    let tokens = lexer::lex(source)?;
+    lexer::reject_unsafe_guest_tokens(&tokens)?;
+    let program = implicit_local_loan_profile::elaborate(tokens)?;
+    let typed = check::check(&program)?;
+    actor_stack_bound::verify(&typed)?;
+    let bytes = wasm::emit(&typed);
+    if bytes.len() > wasm::MAX_OUTPUT {
+        return Err(Diagnostic::new(Pos::default(), "E_OUTPUT_LIMIT", "generated module exceeds 1 MiB"));
+    }
+    Ok(bytes)
+}
+
