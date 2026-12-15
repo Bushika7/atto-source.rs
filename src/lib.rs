@@ -1511,3 +1511,8 @@ pub fn compile_implicit_local_loans_v1(source: &str) -> Result<Vec<u8>, Diagnost
     Ok(bytes)
 }
 
+
+pub mod callable_metadata_plan_v1;
+pub mod callable_metadata_syntax_v1;
+pub mod nominal_enum_local_dispatch_v1;
+pub mod task_actor_scheduling_policy_v1;
