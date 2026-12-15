@@ -7,6 +7,8 @@
 //! rejected with a diagnostic and never produces an artifact. See README.md.
 
 pub mod ast;
+/// Declaration-only architecture metadata preview; no guest admission.
+pub mod architecture_metadata_v1;
 /// Bounded actor DATA transport codec, not guest lowering.
 pub mod actor_adt_data_wire_v1;
 /// Bounded typed-IR application DATA effect closure.
