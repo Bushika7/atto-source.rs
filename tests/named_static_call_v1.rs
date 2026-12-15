@@ -47,10 +47,11 @@ fn shadowing_and_noncallables_do_not_fall_back_to_global_function() {
 }
 
 #[test]
-fn signed_named_function_arguments_use_ordinary_unary_rules() {
-    for (a,b) in [("-5","4"),("+4","2"),("4","-2")] {
-        let expected = compile(&body(&format!("return combine({a},{b});"))).unwrap();
-        assert_eq!(compile(&body(&format!("return combine.call {a},{b};"))).unwrap(), expected);
-        assert_eq!(compile(&body(&format!("return (combine.call {a},{b});"))).unwrap(), expected);
+fn ordinary_numeric_member_arithmetic_unchanged() {
+    let prefix = "fnc foo(a: int): int { return a; } define class CallCounter as pub let int call = 50; end pub fnc main():int { let foo = new CallCounter(); ";
+    let source = |e: &str| format!("{prefix} return {e}; }}");
+    let expected = compile(&source("(foo.call) - 8")).unwrap();
+    for e in ["foo.call -8", "foo.call - 8", "foo.call -/*gap*/8"] {
+        assert_eq!(compile(&source(e)).unwrap(), expected, "{e}");
     }
 }
