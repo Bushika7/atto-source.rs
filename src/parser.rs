@@ -254,8 +254,9 @@ pub(crate) const APPLY_RECORD_LITERAL_NAME: &str = "$atto_apply_record_literal";
 // Do not intercept ordinary numeric member arithmetic in this slice.
 pub(crate) fn bare_call_operand_start(tokens: &[Token]) -> bool {
     let [member, first, ..] = tokens else { return false; };
-    if first.pos.line != member.pos.line
-        || first.pos.col <= member.pos.col.saturating_add(4) {
+    if first.pos.line < member.pos.line
+        || (first.pos.line == member.pos.line
+            && first.pos.col <= member.pos.col.saturating_add(4)) {
         return false;
     }
     match &first.tok {
@@ -265,6 +266,21 @@ pub(crate) fn bare_call_operand_start(tokens: &[Token]) -> bool {
             || (!is_reserved(n) && !matches!(n.as_str(), "ashr" | "eq" | "neq" | "is" | "as" | "matches" | "and" | "or")),
         _ => false,
     }
+}
+
+// Literal-led direct invocation is the first non-member pilot. Preserve
+// ordinary binary operators, typed declarations and contextual identifier
+// syntax until their complete grammar has been audited.
+pub(crate) fn bare_direct_operand_start(tokens: &[Token]) -> bool {
+    let [callee, first, ..] = tokens else { return false; };
+    let Tok::Ident(name) = &callee.tok else { return false; };
+    if is_reserved(name) || first.pos.line < callee.pos.line
+        || (first.pos.line == callee.pos.line
+            && first.pos.col <= callee.pos.col.saturating_add(name.chars().count() as u32)) {
+        return false;
+    }
+    matches!(&first.tok, Tok::Int(_) | Tok::Float(_) | Tok::Str(_) | Tok::Duration(_))
+        || matches!(&first.tok, Tok::Ident(n) if n == "true" || n == "false")
 }
 
 pub fn is_reserved(name: &str) -> bool {
@@ -4011,30 +4027,30 @@ impl Parser {
         Ok(left)
     }
 
-    // Conservative root-only bare call profile. Never consume a comma in
-    // an ordinary argument list; grouping explicitly starts a new root.
-    // A private member marker requires static callable resolution, and may
-    // not dispatch to an ordinary nominal method called "call".
+    // Root-only invocation: commas cannot escape into conventional
+    // argument lists. The old callable-value .call marker retains its
+    // checked resolution; literal-led direct calls use ordinary Call ASTs.
     fn parse_bare_root(&mut self, grouped: bool) -> R<Expr> {
         let pos = self.pos();
         let receiver = match self.peek() {
             Tok::Ident(name) if !is_reserved(name) => name.clone(),
             _ => return self.parse_expr(),
         };
-        if (self.erlang_body && !grouped) || *self.peek_at(1) != Tok::Dot
-            || self.word_at(2) != Some("call") {
+        if self.erlang_body && !grouped {
             return self.parse_expr();
         }
-        let member = &self.toks[self.i + 2];
-        if !bare_call_operand_start(&self.toks[self.i + 2..]) {
+        let callable_value = *self.peek_at(1) == Tok::Dot
+            && self.word_at(2) == Some("call")
+            && bare_call_operand_start(&self.toks[self.i + 2..]);
+        let direct = bare_direct_operand_start(&self.toks[self.i..]);
+        if !callable_value && !direct {
             return self.parse_expr();
         }
-        let line = member.pos.line;
-        for _ in 0..3 { self.advance(); }
+        for _ in 0..if callable_value { 3 } else { 1 } { self.advance(); }
         let mut args = Vec::new();
         loop {
-            if self.pos().line != line || args.len() >= MAX_PARAMS {
-                return Err(Diagnostic::new(self.pos(), "E_SYNTAX", "bare call requires same-line arguments within the call limit"));
+            if args.len() >= MAX_PARAMS {
+                return Err(Diagnostic::new(self.pos(), "E_SYNTAX", "bare call exceeds the call limit"));
             }
             if matches!(self.peek(), Tok::Ident(_)) && *self.peek_at(1) == Tok::Colon {
                 return Err(unsupported(self.pos(), "named arguments"));
@@ -4048,17 +4064,27 @@ impl Parser {
                     Tok::RParen | Tok::RBracket | Tok::RBrace => groups = groups.saturating_sub(1),
                     Tok::PipeGt | Tok::PipeLt if groups == 0 => return Err(Diagnostic::new(
                         token.pos, "E_SYNTAX", "group a pipeline argument or the whole bare call")),
-                    _ if groups == 0 && token.pos.line != line => return Err(Diagnostic::new(
-                        token.pos, "E_SYNTAX", "bare call arguments must stay on the logical line")),
                     _ => {}
                 }
             }
             args.push(arg);
             if !self.eat(&Tok::Comma) { break; }
         }
-        Ok(Expr { kind: ExprKind::MethodCall(
-            Box::new(Expr { kind: ExprKind::Var(receiver), pos }),
-            "$atto_bare_call".into(), args), pos })
+        // Unlike ordinary statements, a recognized bare call is not
+        // terminated implicitly by a newline, brace, or EOF.
+        let expected = if grouped { Tok::RParen } else { Tok::Semi };
+        if *self.peek() != expected {
+            return Err(Diagnostic::new(self.pos(), "E_SYNTAX",
+                if grouped { "grouped bare call requires ')'" }
+                else { "bare call statement requires an explicit ';'" }));
+        }
+        let kind = if callable_value {
+            ExprKind::MethodCall(Box::new(Expr { kind: ExprKind::Var(receiver), pos }),
+                "$atto_bare_call".into(), args)
+        } else {
+            ExprKind::Call(receiver, args)
+        };
+        Ok(Expr { kind, pos })
     }
 
     /// Standalone syntax-only scheduling clause; never returns an executable
