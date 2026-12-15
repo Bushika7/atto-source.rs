@@ -477,12 +477,6 @@ where F: FnMut(&std::path::Path) -> std::io::Result<String> {
             format!("source exceeds {SOURCE_CAP} UTF-8 bytes")));
     }
     let lexical = lexer::lex(source)?;
-    // The closed scoped-resource profile is compiler-owned, not a file or
-    // external package link. Use the same strict admission and lowering as
-    // the browser entry; never fall back on an arbitrary linker error.
-    if is_scoped_span_guest(&lexical)? {
-        return compile_with_path(source, logical_path);
-    }
     reject_unlowered_ensemble_publication(&lexical)?;
     *origin = None;
     if raw_pointer_slot::present(&lexical) {
@@ -498,6 +492,12 @@ where F: FnMut(&std::path::Path) -> std::io::Result<String> {
     // Do not restore the retired closed-expression evaluator.
     if verified_quantities::scalar_contract_header(&lexical) || typed_quantity_header(&lexical) {
         return compile_inner(source, Some(logical_path));
+    }
+    // The closed scoped-resource profile is compiler-owned, not a file or
+    // external package link. Use the same strict admission and lowering as
+    // the browser entry; never fall back on an arbitrary linker error.
+    if is_scoped_span_guest(&lexical)? {
+        return compile_with_path(source, logical_path);
     }
     let mut checked_load = |path: &std::path::Path| -> std::io::Result<String> {
         let loaded = load(path)?;

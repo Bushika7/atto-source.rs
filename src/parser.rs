@@ -1160,7 +1160,8 @@ impl Parser {
             let (method_name, mpos) = self.ident("a trait/interface method")?;
             self.expect(Tok::LParen, "'('")?;
             let params = self.parse_params()?;
-            let ret = self.parse_return_spec(&params)?;
+            let (ret, infer) = self.parse_return_spec(&params)?;
+            if infer { return Err(unsupported(mpos, "inferred trait/interface return type")); }
             let body = if interface {
                 if *self.peek() == Tok::LBrace {
                     return Err(Diagnostic::new(self.pos(), "E_SYNTAX",
