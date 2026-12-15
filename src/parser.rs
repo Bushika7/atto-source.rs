@@ -2822,7 +2822,7 @@ impl Parser {
                 }
                 let at_end = matches!(self.peek(), Tok::Semi | Tok::RBrace | Tok::Comma)
                     || matches!(self.word_at(0), Some("fi" | "end" | "done" | "elif" | "elseif" | "else"));
-                let value = if at_end { None } else { Some(self.parse_expr()?) };
+                let value = if at_end { None } else { Some(self.parse_bare_root(false)?) };
                 if self.in_generator && value.is_some() {
                     return Err(Diagnostic::new(pos, "E_RETURN",
                         "generators may terminate with 'return;' but cannot return a value"));
@@ -3030,7 +3030,7 @@ impl Parser {
                         });
                     }
                 }
-                let e = self.parse_expr()?;
+                let e = self.parse_bare_root(false)?;
                 // Compound addition uses the existing checked binary addition.
                 // Restrict it to locals: field/index targets need once-only lvalue lowering.
                 if *self.peek() == Tok::PlusAssign {
@@ -3303,7 +3303,7 @@ impl Parser {
             ));
         }
         self.advance();
-        let init = self.parse_expr()?;
+        let init = self.parse_bare_root(false)?;
         if (kind == BindKind::Val || explicit_mut) && kind != BindKind::Const {
             if let Some(bindings) = self.struct_value_bindings.as_mut() { bindings.push(pos); }
         }
@@ -3854,6 +3854,67 @@ impl Parser {
         }
         self.height -= links;
         Ok(left)
+    }
+
+    // Conservative root-only bare call profile. Never consume a comma in
+    // an ordinary argument list; grouping explicitly starts a new root.
+    // A private member marker requires static callable resolution, and may
+    // not dispatch to an ordinary nominal method called "call".
+    fn parse_bare_root(&mut self, grouped: bool) -> R<Expr> {
+        let pos = self.pos();
+        let receiver = match self.peek() {
+            Tok::Ident(name) if !is_reserved(name) => name.clone(),
+            _ => return self.parse_expr(),
+        };
+        if (self.erlang_body && !grouped) || *self.peek_at(1) != Tok::Dot
+            || self.word_at(2) != Some("call") {
+            return self.parse_expr();
+        }
+        let Some(member) = self.toks.get(self.i + 2) else { return self.parse_expr(); };
+        let Some(first) = self.toks.get(self.i + 3) else { return self.parse_expr(); };
+        // Only unambiguous ordinary operand starters. Infix keywords,
+        // ambiguous prefix operators and lambda bars retain existing syntax.
+        let starts = match &first.tok {
+            Tok::Int(_) | Tok::Float(_) | Tok::Str(_) | Tok::Duration(_) => true,
+            Tok::Ident(n) => matches!(n.as_str(), "true" | "false" | "new" | "self" |
+                "borrow" | "copy" | "take" | "share" | "freeze" | "weak" | "pin" | "drop" | "mut")
+                || (!is_reserved(n) && !matches!(n.as_str(), "ashr" | "eq" | "neq" | "is" | "as" | "matches" | "and" | "or")),
+            _ => false,
+        };
+        if !starts || first.pos.line != member.pos.line
+            || first.pos.col <= member.pos.col.saturating_add(4) {
+            return self.parse_expr();
+        }
+        let line = member.pos.line;
+        for _ in 0..3 { self.advance(); }
+        let mut args = Vec::new();
+        loop {
+            if self.pos().line != line || args.len() >= MAX_PARAMS {
+                return Err(Diagnostic::new(self.pos(), "E_SYNTAX", "bare call requires same-line arguments within the call limit"));
+            }
+            if matches!(self.peek(), Tok::Ident(_)) && *self.peek_at(1) == Tok::Colon {
+                return Err(unsupported(self.pos(), "named arguments"));
+            }
+            let start = self.i;
+            let arg = self.parse_expr()?;
+            let mut groups = 0usize;
+            for token in &self.toks[start..self.i] {
+                match token.tok {
+                    Tok::LParen | Tok::LBracket | Tok::LBrace => groups += 1,
+                    Tok::RParen | Tok::RBracket | Tok::RBrace => groups = groups.saturating_sub(1),
+                    Tok::PipeGt | Tok::PipeLt if groups == 0 => return Err(Diagnostic::new(
+                        token.pos, "E_SYNTAX", "group a pipeline argument or the whole bare call")),
+                    _ if groups == 0 && token.pos.line != line => return Err(Diagnostic::new(
+                        token.pos, "E_SYNTAX", "bare call arguments must stay on the logical line")),
+                    _ => {}
+                }
+            }
+            args.push(arg);
+            if !self.eat(&Tok::Comma) { break; }
+        }
+        Ok(Expr { kind: ExprKind::MethodCall(
+            Box::new(Expr { kind: ExprKind::Var(receiver), pos }),
+            "$atto_bare_call".into(), args), pos })
     }
 
     pub fn parse_expr(&mut self) -> R<Expr> {
@@ -5001,7 +5062,7 @@ impl Parser {
                 // deliberate `(value : T)` remains legal even as a ternary arm.
                 let old = self.ascription_colon;
                 self.ascription_colon = true;
-                let inner = self.parse_expr();
+                let inner = self.parse_bare_root(true);
                 self.ascription_colon = old;
                 let inner = inner?;
                 if *self.peek() == Tok::Comma {
