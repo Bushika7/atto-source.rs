@@ -23,6 +23,7 @@ pub mod scalar_frame_events;
 pub mod lambda_types;
 mod direct_lambda;
 mod task_desugar;
+mod inheritance;
 mod task_plan;
 pub use task_plan::MAX_TASK_SLOTS;
 pub(crate) use task_plan::{task_slot_offset, TASK_FRAME_BYTES};
@@ -938,7 +939,8 @@ pub fn check(p: &Program) -> R<TProgram> {
 pub(crate) fn check_with_return_origin(p: &Program, bodies: &crate::project_body_origin::Bodies,
     origin: &mut Option<(String, Pos, bool)>) -> R<TProgram> {
     *origin = None;
-    let desugared = task_desugar::desugar(p)?;
+    let inherited = inheritance::lower(p)?;
+    let desugared = task_desugar::desugar(&inherited)?;
     let lowered = direct_lambda::lower(&desugared)?;
     check_lowered(&lowered, bodies, origin)
 }

@@ -814,6 +814,17 @@ impl Parser {
                 }
             }
             match (self.word_at(at), self.word_at(at + 1)) {
+                (Some("define"), Some("pub")) if !public
+                    && matches!(self.word_at(2), Some("trait" | "interface")) => {
+                    let interface = self.word_at(2) == Some("interface");
+                    self.i += 3;
+                    prog.contracts.push(self.parse_contract(true, interface)?);
+                }
+                (Some("define"), Some("trait" | "interface")) => {
+                    let interface = self.word_at(at + 1) == Some("interface");
+                    self.i += at + 2;
+                    prog.contracts.push(self.parse_contract(public, interface)?);
+                }
                 (Some("define"), Some("class")) => {
                     self.i += at + 2;
                     prog.classes.push(self.parse_class(public)?);
@@ -1102,7 +1113,7 @@ impl Parser {
             if mutable_receiver {
                 out.mutable_methods.push(out.methods.len());
             }
-            out.methods.push(Method { name, pos, public, is_static: false, params, ret, body });
+            out.methods.push(Method { name, pos, public, is_static: false, override_member: false, params, ret, body });
         } else {
             return Err(self.expected("an attached constructor or mtd"));
         }
@@ -1110,6 +1121,67 @@ impl Parser {
     }
 
     /// After `define class`: `Name as { class_member } end`.
+    fn parse_parent_names(&mut self, context: &str) -> R<Vec<(String, Pos)>> {
+        let mut names = Vec::new();
+        loop {
+            if names.len() >= MAX_MEMBERS {
+                return Err(Diagnostic::new(self.pos(), "E_SOURCE_LIMIT", "too many inherited types"));
+            }
+            let (name, pos) = self.ident(context)?;
+            if names.iter().any(|(n, _): &(String, Pos)| n == &name) {
+                return Err(Diagnostic::new(pos, "E_DUPLICATE",
+                    format!("duplicate {context} '{name}'")));
+            }
+            names.push((name, pos));
+            if !self.eat(&Tok::Comma) { break; }
+        }
+        Ok(names)
+    }
+
+    /// A trait supplies default methods; an interface only specifies required signatures.
+    fn parse_contract(&mut self, public: bool, interface: bool) -> R<ContractDecl> {
+        let (name, pos) = self.ident("a trait or interface name")?;
+        self.expect_word("as")?;
+        let mut methods: Vec<Method> = Vec::new();
+        while !self.eat_word("end") {
+            if *self.peek() == Tok::Eof {
+                return Err(self.expected("'end' to close trait or interface"));
+            }
+            if methods.len() >= MAX_MEMBERS {
+                return Err(Diagnostic::new(self.pos(), "E_SOURCE_LIMIT", "too many trait/interface members"));
+            }
+            self.eat_word("pub");
+            if self.eat_word("private") || self.is_word("static") || self.is_word("override") {
+                return Err(Diagnostic::new(self.pos(), "E_SYNTAX",
+                    "trait/interface members cannot be private, static or override"));
+            }
+            self.eat_word("fnc");
+            self.eat_word("method");
+            let (method_name, mpos) = self.ident("a trait/interface method")?;
+            self.expect(Tok::LParen, "'('")?;
+            let params = self.parse_params()?;
+            let ret = self.parse_return_spec(&params)?;
+            let body = if interface {
+                if *self.peek() == Tok::LBrace {
+                    return Err(Diagnostic::new(self.pos(), "E_SYNTAX",
+                        "interface methods require signatures without bodies"));
+                }
+                self.terminator()?;
+                Vec::new()
+            } else {
+                self.parse_block()?
+            };
+            if methods.iter().any(|m| m.name == method_name && m.params.len() == params.len()) {
+                return Err(Diagnostic::new(mpos, "E_DUPLICATE",
+                    format!("duplicate member '{method_name}' with arity {} in '{name}'", params.len())));
+            }
+            methods.push(Method { name: method_name, pos: mpos, public: true,
+                is_static: false, override_member: false, params, ret, body });
+        }
+        Ok(ContractDecl { name, pos, public, interface, methods })
+    }
+
+
     fn parse_class(&mut self, public: bool) -> R<ClassDecl> {
         let (name, pos) = self.ident("a class name")?;
         reject_intrinsic_type_name(&name, pos)?;
@@ -1121,6 +1193,8 @@ impl Parser {
             ));
         }
         self.decl_head("class")?;
+        let bases = if self.eat_word("extends") { self.parse_parent_names("class base")? } else { Vec::new() };
+        let implements = if self.eat_word("implements") { self.parse_parent_names("trait or interface")? } else { Vec::new() };
         self.expect_word("as")?;
         let m = self.parse_members(&name, false, "end")?;
         Ok(ClassDecl {
@@ -1128,6 +1202,7 @@ impl Parser {
             pos,
             public,
             state_container: false,
+            bases, implements,
             fields: m.fields,
             ctor: m.ctor,
             methods: m.methods,
@@ -1208,7 +1283,7 @@ impl Parser {
         if fields.is_empty() {
             return Err(Diagnostic::new(pos, "E_STATE", "protected state requires at least one scalar field"));
         }
-        Ok(ClassDecl { name, pos, public, state_container: true,
+        Ok(ClassDecl { name, pos, public, state_container: true, bases: Vec::new(), implements: Vec::new(),
             fields, ctor: None, methods })
     }
 
@@ -1431,6 +1506,11 @@ impl Parser {
                 FieldVisibility::Private
             } else { FieldVisibility::Private };
             let public = visibility == FieldVisibility::Public;
+            let override_member = self.eat_word("override");
+            if override_member && (actor || visibility == FieldVisibility::Package ||
+                !(matches!(self.word_at(0), Some("fnc" | "method" | "mtd")) || *self.peek_at(1) == Tok::LParen || self.is_return_first_header())) {
+                return Err(Diagnostic::new(mpos, "E_OVERRIDE", "override requires a class instance method declaration"));
+            }
             // Inline actor mtd receive is the same sealed ingress as bare
             // receive. Keep the visibility and duplicate checks below; never
             // parse it as an ordinary callable method or strip a general mtd.
@@ -1454,7 +1534,7 @@ impl Parser {
                         return Err(unsupported(self.pos(), &format!("'{w}' static functions")));
                     }
                     self.expect_word("fnc")?;
-                    let method = self.parse_method(public, true)?;
+                    let method = self.parse_method(public, true, false)?;
                     m.methods.push(method);
                 }
                 Some("constructor") => {
@@ -1536,7 +1616,7 @@ impl Parser {
                 }
                 Some("fnc" | "method" | "mtd") => {
                     self.advance();
-                    let method = self.parse_method(public, false)?;
+                    let method = self.parse_method(public, false, override_member)?;
                     m.methods.push(method);
                 }
                 // No keyword: return-first class/actor method, e.g.
@@ -1545,7 +1625,7 @@ impl Parser {
                     if visibility == FieldVisibility::Package {
                         return Err(unsupported(mpos, "pub[pkg] on non-field class members"));
                     }
-                    let method = self.parse_method(public, false)?;
+                    let method = self.parse_method(public, false, override_member)?;
                     m.methods.push(method);
                 }
                 Some("susp" | "suspends") if actor => {
@@ -1583,7 +1663,7 @@ impl Parser {
                     m.receive = Some(r);
                 }
                 Some(_) if *self.peek_at(1) == Tok::LParen => {
-                    let method = self.parse_method(public, false)?;
+                    let method = self.parse_method(public, false, override_member)?;
                     m.methods.push(method);
                 }
                 Some(_) if *self.peek_at(1) == Tok::Colon && !actor => {
@@ -1755,7 +1835,7 @@ impl Parser {
     }
 
     /// Method head after any `fnc`/`method`/`static fnc` keyword.
-    fn parse_method(&mut self, public: bool, is_static: bool) -> R<Method> {
+    fn parse_method(&mut self, public: bool, is_static: bool, override_member: bool) -> R<Method> {
         let CallableHeader {
             name, pos, params, ret, infer, arrow_type, colon_type, return_first,
         } = self.parse_named_callable_header("a method name")?;
@@ -1769,6 +1849,7 @@ impl Parser {
             pos,
             public,
             is_static,
+            override_member,
             params,
             ret,
             body,
