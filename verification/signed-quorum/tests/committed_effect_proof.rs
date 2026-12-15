@@ -5,14 +5,14 @@ use sha2::{Digest, Sha256};
 fn delta_for(resource: u8) -> i64 {
     match resource { 1 => -7, 2 => 7, _ => 0 }
 }
-fn message(resource: u8, epoch: u64, delta: i64, id: u8) -> Vec<u8> {
+fn message(resource: u8, epoch: u64, delta: i64, decision: u8, id: u8) -> Vec<u8> {
     let mut b = b"atto-committed-effect-fixture-v1\0".to_vec();
     b.extend_from_slice(&[7; 16]);
     b.extend_from_slice(&Sha256::digest(b"atto-theatre-raft-settlement-test-fixture-v1"));
     b.extend_from_slice(&[resource; 16]);
     b.extend_from_slice(&epoch.to_be_bytes());
     b.extend_from_slice(&delta.to_be_bytes());
-    b.extend_from_slice(&[1, id]);
+    b.extend_from_slice(&[decision, id]);
     b
 }
 fn verify_effect(resource: u8, epoch: u64, delta: i64, proof: &[(u8, Vec<u8>)], keys: &[VerifyingKey; 5]) -> bool {
@@ -26,7 +26,7 @@ fn verify_effect(resource: u8, epoch: u64, delta: i64, proof: &[(u8, Vec<u8>)], 
         if seen & bit != 0 { return false; }
         seen |= bit;
         let Ok(sig) = Signature::from_slice(bytes) else { return false; };
-        if keys[usize::from(*id - 1)].verify_strict(&message(resource, epoch, delta, *id), &sig).is_err() {
+        if keys[usize::from(*id - 1)].verify_strict(&message(resource, epoch, delta, 1, *id), &sig).is_err() {
             return false;
         }
     }
@@ -40,9 +40,9 @@ fn committed_effect_fixture_parity() {
         let delta = delta_for(resource);
         let all: Vec<_> = keys.iter().enumerate().map(|(i,k)| {
             let id = (i+1) as u8;
-            (id, k.sign(&message(resource,1,delta,id)).to_bytes().to_vec())
+            (id, k.sign(&message(resource,1,delta,1,id)).to_bytes().to_vec())
         }).collect();
-        assert_eq!(message(resource,1,delta,1).len(),115);
+        assert_eq!(message(resource,1,delta,1,1).len(),115);
         if resource == 1 {
             let hex: String = all[0].1.iter().map(|b|format!("{b:02x}")).collect();
             assert_eq!(hex,"68006438130ef21b608ea4d859988705f497e47520a09e9ba811063d490cfb1f90d1bb2e39d4d6b40416b3d47504fe008bdff254a89b021f5effafd5c2481006");
@@ -62,6 +62,9 @@ fn committed_effect_fixture_parity() {
             let mut bad=p.clone();bad[1].1[bit/8]^=1u8<<(bit%8);
             assert!(!verify_effect(resource,1,delta,&bad,&pubs));
         }
+        let mut wrong_decision=p.clone();
+        wrong_decision[1].1=keys[1].sign(&message(resource,1,delta,2,2)).to_bytes().to_vec();
+        assert!(!verify_effect(resource,1,delta,&wrong_decision,&pubs));
         for id in [0,6] {
             let mut bad=p.clone();bad[0].0=id;
             assert!(!verify_effect(resource,1,delta,&bad,&pubs));
