@@ -110,7 +110,7 @@ impl Resolver<'_> {
             let inherited = self.expand(parent_index, depth + 1)?;
             interfaces.extend(inherited.interfaces);
             for f in inherited.fields {
-                if !f.value.public {
+                if f.value.visibility != crate::ast::FieldVisibility::Public {
                     return Err(fail(*pos, "E_UNSUPPORTED",
                         format!("inheriting private field '{}.{}' is not yet supported",
                             f.origin, f.value.name)));
@@ -124,7 +124,6 @@ impl Resolver<'_> {
                         format!("inheriting private method '{}.{}' is not yet supported",
                             m.origin, m.value.name)));
                 }
-                let name = m.value.name.clone();
                 merge_pick(&mut methods, method_slot(&m.value), m);
             }
         }
