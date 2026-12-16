@@ -24,6 +24,7 @@ enum Input {
 }
 
 fn usage() -> ExitCode {
+    eprintln!("       attoc --return-clause-report <input.atto> UNIT COMPILER_SHA CONFIG_SHA256 SNAPSHOT_SHA256\n       attoc --index-facts <input.atto> UNIT (legacy scalar graph pilot)");
     eprintln!("usage: attoc [--verify=strict|--emit=js|--owned-unwind-v1|--coverage=functions|--typed-overflow-recovery-v1] <input.atto> [-o out.wasm]\n       attoc --check <input.atto>\n       attoc --package <input.atto> [-o out.wasm]\n       attoc --package-root DIR --entry relative.atto [-o out.wasm]\n       attoc --package-root DIR --entry relative.atto --trusted-lock-sha256 DIGEST [-o out.wasm]");
     ExitCode::from(2)
 }
@@ -79,6 +80,52 @@ fn json_check(args: &[String]) -> ExitCode {
 
 fn main() -> ExitCode {
     let raw: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(not(target_arch = "wasm32"))]
+    if raw.first().is_some_and(|s| s == "--return-clause-report") {
+        use std::io::Write;
+        if raw.len() != 6 || !raw[1].ends_with(".atto") { return usage(); }
+        if !std::fs::symlink_metadata(&raw[1]).is_ok_and(|m|m.is_file()) { return ExitCode::from(2); }
+        let input = match std::fs::File::open(&raw[1]) {
+            Ok(f) => f,
+            Err(e) => { eprintln!("return clause source: {e}"); return ExitCode::from(2); }
+        };
+        let mut bytes = Vec::new();
+        const LIMIT: usize = 64 * 1024;
+        if input.take((LIMIT + 1) as u64).read_to_end(&mut bytes).is_err() || bytes.len() > LIMIT {
+            eprintln!("return clause source exceeds budget or could not be read");
+            return ExitCode::from(2);
+        }
+        let source = match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(_) => { eprintln!("return clause source must be UTF-8"); return ExitCode::from(2); }
+        };
+        // Identity is caller-declared. This check-only report path never
+        // emits executable code or writes a workspace artifact.
+        match atto_compiler::index_facts::emit_return_clause_report(
+            &source, &raw[2], &raw[3], &raw[4], &raw[5]) {
+            Ok(report) => {
+                if writeln!(std::io::stdout().lock(), "{report}").is_err() {
+                    return ExitCode::from(1);
+                }
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => { eprintln!("{e}"); return ExitCode::from(1); }
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if raw.first().is_some_and(|s| s=="--index-facts") {
+        use std::io::Write;
+        if raw.len()!=3 || !raw[1].ends_with(".atto") { return usage(); }
+        if !std::fs::symlink_metadata(&raw[1]).is_ok_and(|m|m.is_file()) { return ExitCode::from(2); }
+        let input=match std::fs::File::open(&raw[1]) {Ok(f)=>f,Err(e)=>{eprintln!("index source: {e}");return ExitCode::from(2);}};
+        let mut bytes=Vec::new();
+        if input.take((atto_compiler::SOURCE_CAP+1) as u64).read_to_end(&mut bytes).is_err() || bytes.len()>atto_compiler::SOURCE_CAP {return ExitCode::from(2);}
+        let source=match String::from_utf8(bytes){Ok(s)=>s,Err(_)=>return ExitCode::from(2)};
+        match atto_compiler::index_facts::emit(&source,&raw[2]) {
+            Ok(facts)=>{if writeln!(std::io::stdout().lock(),"{facts}").is_err(){return ExitCode::from(1);} return ExitCode::SUCCESS;}
+            Err(e)=>{eprintln!("{e}");return ExitCode::from(1);}
+        }
+    }
     if raw.first().is_some_and(|s|s=="--diagnostic-format=jsonl"){return json_check(&raw);} 
     if raw.first().is_some_and(|s|s=="--sequence-heap32-wasm-v1"||s=="--growing-array-host-backed-v1"||s=="--host-backed-task-v1"||s=="--hosted-dual-stdio-v1"||s=="--hosted-triple-stdio-v1"||s=="--hosted-stdin-match-v1"||s=="--hosted-stdin-echo-v1"||s=="--typed-overflow-recovery-v1"){
         if raw.len()!=4||raw[2]!="-o"||raw[1].starts_with('-')||!raw[3].ends_with(".wasm"){return usage();}
