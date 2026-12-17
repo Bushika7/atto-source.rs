@@ -9,21 +9,6 @@ use crate::ast::*;
 use crate::diag::{Diagnostic, Pos};
 use crate::lexer::{Tok, Token};
 
-/// Closed scheduling field vocabulary. Syntax-only, not admission authority.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PlacementField {
-    Affinity,
-    Telemetry,
-    MaxParallelism,
-}
-
-/// Ordered expressions are retained for later typing and caller evaluation.
-#[derive(Debug)]
-pub enum PlacementSyntax {
-    Fields(Vec<(PlacementField, Expr)>),
-    Policy(Expr),
-}
-
 pub const MAX_DEPTH: u32 = 128;
 /// Guard the much heavier recursive lambda-type / lambda-body frames on
 /// small Rust test-worker stacks before generic parser depth is exhausted.
@@ -302,7 +287,6 @@ pub struct Parser {
     named_stage_allowed: bool,
     named_stage_helpers: Vec<Func>,
     implicit_local_loan_profile: bool,
-    warnings: Vec<Diagnostic>,
 }
 
 struct TypeFirstField {
@@ -441,7 +425,6 @@ impl Parser {
             named_stage_allowed: false,
             named_stage_helpers: Vec::new(),
             implicit_local_loan_profile: false,
-            warnings: Vec::new(),
         }
     }
 
@@ -449,12 +432,6 @@ impl Parser {
         let mut parser = Self::new(toks);
         parser.implicit_local_loan_profile = true;
         parser
-    }
-
-    /// Nonfatal parser diagnostics. Speculative parser clones retain their
-    /// own warnings; only a selected parse may publish them.
-    pub fn warnings(&self) -> &[Diagnostic] {
-        &self.warnings
     }
 
     fn peek(&self) -> &Tok {
@@ -837,17 +814,6 @@ impl Parser {
                 }
             }
             match (self.word_at(at), self.word_at(at + 1)) {
-                (Some("define"), Some("pub")) if !public
-                    && matches!(self.word_at(2), Some("trait" | "interface")) => {
-                    let interface = self.word_at(2) == Some("interface");
-                    self.i += 3;
-                    prog.contracts.push(self.parse_contract(true, interface)?);
-                }
-                (Some("define"), Some("trait" | "interface")) => {
-                    let interface = self.word_at(at + 1) == Some("interface");
-                    self.i += at + 2;
-                    prog.contracts.push(self.parse_contract(public, interface)?);
-                }
                 (Some("define"), Some("class")) => {
                     self.i += at + 2;
                     prog.classes.push(self.parse_class(public)?);
@@ -1136,7 +1102,7 @@ impl Parser {
             if mutable_receiver {
                 out.mutable_methods.push(out.methods.len());
             }
-            out.methods.push(Method { name, pos, public, is_static: false, override_member: false, params, ret, body });
+            out.methods.push(Method { name, pos, public, is_static: false, params, ret, body });
         } else {
             return Err(self.expected("an attached constructor or mtd"));
         }
@@ -1144,68 +1110,6 @@ impl Parser {
     }
 
     /// After `define class`: `Name as { class_member } end`.
-    fn parse_parent_names(&mut self, context: &str) -> R<Vec<(String, Pos)>> {
-        let mut names = Vec::new();
-        loop {
-            if names.len() >= MAX_MEMBERS {
-                return Err(Diagnostic::new(self.pos(), "E_SOURCE_LIMIT", "too many inherited types"));
-            }
-            let (name, pos) = self.ident(context)?;
-            if names.iter().any(|(n, _): &(String, Pos)| n == &name) {
-                return Err(Diagnostic::new(pos, "E_DUPLICATE",
-                    format!("duplicate {context} '{name}'")));
-            }
-            names.push((name, pos));
-            if !self.eat(&Tok::Comma) { break; }
-        }
-        Ok(names)
-    }
-
-    /// A trait supplies default methods; an interface only specifies required signatures.
-    fn parse_contract(&mut self, public: bool, interface: bool) -> R<ContractDecl> {
-        let (name, pos) = self.ident("a trait or interface name")?;
-        self.expect_word("as")?;
-        let mut methods: Vec<Method> = Vec::new();
-        while !self.eat_word("end") {
-            if *self.peek() == Tok::Eof {
-                return Err(self.expected("'end' to close trait or interface"));
-            }
-            if methods.len() >= MAX_MEMBERS {
-                return Err(Diagnostic::new(self.pos(), "E_SOURCE_LIMIT", "too many trait/interface members"));
-            }
-            self.eat_word("pub");
-            if self.eat_word("private") || self.is_word("static") || self.is_word("override") {
-                return Err(Diagnostic::new(self.pos(), "E_SYNTAX",
-                    "trait/interface members cannot be private, static or override"));
-            }
-            self.eat_word("fnc");
-            self.eat_word("method");
-            let (method_name, mpos) = self.ident("a trait/interface method")?;
-            self.expect(Tok::LParen, "'('")?;
-            let params = self.parse_params()?;
-            let (ret, infer) = self.parse_return_spec(&params)?;
-            if infer { return Err(unsupported(mpos, "inferred trait/interface return type")); }
-            let body = if interface {
-                if *self.peek() == Tok::LBrace {
-                    return Err(Diagnostic::new(self.pos(), "E_SYNTAX",
-                        "interface methods require signatures without bodies"));
-                }
-                self.terminator()?;
-                Vec::new()
-            } else {
-                self.parse_block()?
-            };
-            if methods.iter().any(|m| m.name == method_name && m.params.len() == params.len()) {
-                return Err(Diagnostic::new(mpos, "E_DUPLICATE",
-                    format!("duplicate member '{method_name}' with arity {} in '{name}'", params.len())));
-            }
-            methods.push(Method { name: method_name, pos: mpos, public: true,
-                is_static: false, override_member: false, params, ret, body });
-        }
-        Ok(ContractDecl { name, pos, public, interface, methods })
-    }
-
-
     fn parse_class(&mut self, public: bool) -> R<ClassDecl> {
         let (name, pos) = self.ident("a class name")?;
         reject_intrinsic_type_name(&name, pos)?;
@@ -1216,9 +1120,7 @@ impl Parser {
                 "Pointer is a compiler-known builtin and may not be defined as a user class",
             ));
         }
-        if *self.peek() == Tok::Lt { return Err(unsupported(self.pos(), "generic classes")); }
-        let bases = if self.eat_word("extends") { self.parse_parent_names("class base")? } else { Vec::new() };
-        let implements = if self.eat_word("implements") { self.parse_parent_names("trait or interface")? } else { Vec::new() };
+        self.decl_head("class")?;
         self.expect_word("as")?;
         let m = self.parse_members(&name, false, "end")?;
         Ok(ClassDecl {
@@ -1226,7 +1128,6 @@ impl Parser {
             pos,
             public,
             state_container: false,
-            bases, implements,
             fields: m.fields,
             ctor: m.ctor,
             methods: m.methods,
@@ -1291,7 +1192,7 @@ impl Parser {
                     "state container supports only a state {} block and instance methods"));
             }
             self.state_method = true;
-            let result = self.parse_method(method_public, false, false);
+            let result = self.parse_method(method_public, false);
             self.state_method = false;
             let method = result?;
             if method.params.iter().any(|p| p.name == "s") {
@@ -1307,7 +1208,7 @@ impl Parser {
         if fields.is_empty() {
             return Err(Diagnostic::new(pos, "E_STATE", "protected state requires at least one scalar field"));
         }
-        Ok(ClassDecl { name, pos, public, state_container: true, bases: Vec::new(), implements: Vec::new(),
+        Ok(ClassDecl { name, pos, public, state_container: true,
             fields, ctor: None, methods })
     }
 
@@ -1530,11 +1431,6 @@ impl Parser {
                 FieldVisibility::Private
             } else { FieldVisibility::Private };
             let public = visibility == FieldVisibility::Public;
-            let override_member = self.eat_word("override");
-            if override_member && (actor || visibility == FieldVisibility::Package ||
-                !(matches!(self.word_at(0), Some("fnc" | "method" | "mtd")) || *self.peek_at(1) == Tok::LParen || self.is_return_first_header())) {
-                return Err(Diagnostic::new(mpos, "E_OVERRIDE", "override requires a class instance method declaration"));
-            }
             // Inline actor mtd receive is the same sealed ingress as bare
             // receive. Keep the visibility and duplicate checks below; never
             // parse it as an ordinary callable method or strip a general mtd.
@@ -1558,7 +1454,7 @@ impl Parser {
                         return Err(unsupported(self.pos(), &format!("'{w}' static functions")));
                     }
                     self.expect_word("fnc")?;
-                    let method = self.parse_method(public, true, false)?;
+                    let method = self.parse_method(public, true)?;
                     m.methods.push(method);
                 }
                 Some("constructor") => {
@@ -1640,7 +1536,7 @@ impl Parser {
                 }
                 Some("fnc" | "method" | "mtd") => {
                     self.advance();
-                    let method = self.parse_method(public, false, override_member)?;
+                    let method = self.parse_method(public, false)?;
                     m.methods.push(method);
                 }
                 // No keyword: return-first class/actor method, e.g.
@@ -1649,7 +1545,7 @@ impl Parser {
                     if visibility == FieldVisibility::Package {
                         return Err(unsupported(mpos, "pub[pkg] on non-field class members"));
                     }
-                    let method = self.parse_method(public, false, override_member)?;
+                    let method = self.parse_method(public, false)?;
                     m.methods.push(method);
                 }
                 Some("susp" | "suspends") if actor => {
@@ -1687,7 +1583,7 @@ impl Parser {
                     m.receive = Some(r);
                 }
                 Some(_) if *self.peek_at(1) == Tok::LParen => {
-                    let method = self.parse_method(public, false, override_member)?;
+                    let method = self.parse_method(public, false)?;
                     m.methods.push(method);
                 }
                 Some(_) if *self.peek_at(1) == Tok::Colon && !actor => {
@@ -1859,7 +1755,7 @@ impl Parser {
     }
 
     /// Method head after any `fnc`/`method`/`static fnc` keyword.
-    fn parse_method(&mut self, public: bool, is_static: bool, override_member: bool) -> R<Method> {
+    fn parse_method(&mut self, public: bool, is_static: bool) -> R<Method> {
         let CallableHeader {
             name, pos, params, ret, infer, arrow_type, colon_type, return_first,
         } = self.parse_named_callable_header("a method name")?;
@@ -1873,7 +1769,6 @@ impl Parser {
             pos,
             public,
             is_static,
-            override_member,
             params,
             ret,
             body,
@@ -2776,10 +2671,6 @@ impl Parser {
 
     fn parse_stmt(&mut self) -> R<Stmt> {
         let pos = self.pos();
-        if self.lifecycle_start() {
-            self.lifecycle_statement()?;
-            return Err(unsupported(pos, "actor lifecycle execution"));
-        }
         // The lexer retains single-character carets and questions for XOR
         // and postfix propagation. Only a contiguous statement marker is
         // coalesced here, including the six-character long spelling.
@@ -2794,13 +2685,8 @@ impl Parser {
             if explicit { self.advance(); }
             return self.parse_conditional_return(pos, explicit);
         }
-        if *self.peek() == Tok::At
-            || (matches!(self.word_at(0), Some("int" | "bool" | "string" | "String"))
-                && *self.peek_at(1) == Tok::At)
-        {
-            let stmt = self.parse_binding()?;
-            self.terminator()?;
-            return Ok(stmt);
+        if *self.peek() == Tok::At {
+            return Err(unsupported(pos, "annotations"));
         }
         if *self.peek() == Tok::LBrace || *self.peek() == Tok::LBracket {
             return Err(unsupported(pos, "destructuring"));
@@ -2912,6 +2798,23 @@ impl Parser {
                 self.terminator()?;
                 // Existing checker owns mutability, exact type and scope.
                 Ok(Stmt::Assign { name, value, pos })
+            }
+            Some("fnc") if matches!(self.peek_at(1), Tok::Ident(_))
+                && *self.peek_at(2) == Tok::Assign => {
+                self.advance();
+                let (name, _) = self.ident("a local callable binding name")?;
+                self.expect(Tok::Assign, "'=' after callable binding name")?;
+                let lambda_pos = self.pos();
+                let kind = if *self.peek() == Tok::LParen {
+                    self.parse_explicit_fnc_lambda()?
+                } else if *self.peek() == Tok::Pipe {
+                    self.parse_lambda()?
+                } else {
+                    return Err(self.expected("a parenthesized or pipe lambda head after fnc name ="));
+                };
+                self.expect(Tok::Semi, "';' after explicit fnc binding")?;
+                Ok(Stmt::Bind { kind: BindKind::Const, name, ty: None,
+                    init: Expr { kind, pos: lambda_pos }, pos })
             }
             Some("val" | "const" | "let") => {
                 let s = self.parse_binding()?;
@@ -3049,10 +2952,6 @@ impl Parser {
             Some("do") if self.word_at(1) == Some("maybe") => {
                 Err(unsupported(pos, "'do maybe' value matching"))
             }
-            // A bare select statement discards the produced Future. Do not
-            // let this fall through to the generic unsupported-expression path.
-            Some("select") => Err(Diagnostic::new(pos, "E_SELECT_UNUSED",
-                "unused select Future; bind it, explicitly await it, or use supervised do select")),
             Some("do") if self.word_at(1) == Some("select") => {
                 Err(unsupported(pos, "supervised detached 'do select' (legacy lexical block retired)"))
             }
@@ -3400,36 +3299,30 @@ impl Parser {
     /// grammar.ebnf `binding_decl`: `("val"|"const"|"let") (IDENT ":" type_ref | [type_ref] IDENT) "=" expression`.
     fn parse_binding(&mut self) -> R<Stmt> {
         let pos = self.pos();
-        let prefix_ty = if matches!(self.word_at(0), Some("int" | "bool" | "string" | "String"))
-            && *self.peek_at(1) == Tok::At
-        {
-            Some(self.parse_type()?)
-        } else { None };
-        let mut kind = if self.eat_word("val") {
+        let kind = if self.eat_word("val") {
             BindKind::Val
-        } else if self.eat_word("const") || self.eat(&Tok::At) {
+        } else if self.eat_word("const") {
             BindKind::Const
         } else if self.eat_word("let") {
             BindKind::Let
         } else {
-            return Err(self.expected("'val', 'const', '@' or 'let'"));
+            return Err(self.expected("'val', 'const' or 'let'"));
         };
+        // Java Parser.parseReferentMutability: `const mut` / `let mut` request a
+        // mutable referent (no effect on scalar values); `val` already means
+        // `const mut`, so `val mut` is a duplicate qualifier.
         let explicit_mut = self.is_word("mut");
         if explicit_mut {
             if kind == BindKind::Val {
-                self.warnings.push(Diagnostic::new(
-                    self.pos(), "redundant_mut", "'val' already implies mutable contents",
+                return Err(Diagnostic::new(
+                    self.pos(),
+                    "E_SYNTAX",
+                    "'val' already means 'const mut'; 'val mut' is a duplicate mutability qualifier",
                 ));
             }
             self.advance();
-            // All fixed mutable spellings use the existing Val AST. This
-            // does not widen the legacy checker's aggregate write authority.
-            if kind == BindKind::Const { kind = BindKind::Val; }
         }
-        let (name, ty) = if let Some(ty) = prefix_ty {
-            let (name, _) = self.ident("a variable name")?;
-            (name, Some(ty))
-        } else if matches!(self.peek(), Tok::Ident(_)) && *self.peek_at(1) == Tok::Colon {
+        let (name, ty) = if matches!(self.peek(), Tok::Ident(_)) && *self.peek_at(1) == Tok::Colon {
             let (name, _) = self.ident("a variable name")?;
             self.advance();
             (name, Some(self.parse_type()?))
@@ -4063,50 +3956,6 @@ impl Parser {
         Ok(Expr { kind: ExprKind::MethodCall(
             Box::new(Expr { kind: ExprKind::Var(receiver), pos }),
             "$atto_bare_call".into(), args), pos })
-    }
-
-    /// Standalone syntax-only scheduling clause; never returns an executable
-    /// task or actor node. Expressions remain untyped and unevaluated.
-    pub fn parse_placement_preview(&mut self, actor: bool) -> R<PlacementSyntax> {
-        self.expect_word("with")?;
-        let result = if self.eat(&Tok::LBrace) {
-            let mut fields = Vec::with_capacity(3);
-            let mut seen = 0u8;
-            while *self.peek() != Tok::RBrace {
-                let (key, pos) = self.ident("a scheduling field")?;
-                let field = match key.as_str() {
-                    "affinity" => PlacementField::Affinity,
-                    "telemetry" => PlacementField::Telemetry,
-                    "max_parallelism" if actor => PlacementField::MaxParallelism,
-                    "max_parallelism" => return Err(Diagnostic::new(pos,
-                        "E_PLACEMENT_ACTOR_ONLY", "max_parallelism is actor-only")),
-                    _ => return Err(Diagnostic::new(pos, "E_PLACEMENT_FIELD",
-                        "unknown scheduling field")),
-                };
-                let bit = 1u8 << (field as u8);
-                if seen & bit != 0 {
-                    return Err(Diagnostic::new(pos, "E_PLACEMENT_DUPLICATE",
-                        "duplicate scheduling field"));
-                }
-                seen |= bit;
-                self.expect(Tok::Colon, "':' after scheduling field")?;
-                fields.push((field, self.parse_expr()?));
-                if !self.eat(&Tok::Comma) { break; }
-            }
-            self.expect(Tok::RBrace, "'}' after scheduling fields")?;
-            PlacementSyntax::Fields(fields)
-        } else if self.eat(&Tok::LParen) {
-            let policy = self.parse_expr()?;
-            self.expect(Tok::RParen, "')' after scheduling policy")?;
-            PlacementSyntax::Policy(policy)
-        } else {
-            let (name, pos) = self.ident("a typed scheduling policy")?;
-            PlacementSyntax::Policy(Expr { kind: ExprKind::Var(name), pos })
-        };
-        if *self.peek() != Tok::Eof {
-            return Err(self.expected("end of scheduling clause"));
-        }
-        Ok(result)
     }
 
     pub fn parse_expr(&mut self) -> R<Expr> {
@@ -4749,13 +4598,13 @@ impl Parser {
             // Ownership is a prefix unary expression, like trap. Its operand
             // may be a name, postfix chain, or a grouped expression; the
             // canonical spelling never requires parentheses around a name.
-            Tok::Ident(s) if matches!(s.as_str(), "borrow" | "copy" | "take" | "move" | "share" | "freeze" | "weak" | "pin" | "drop")
+            Tok::Ident(s) if matches!(s.as_str(), "borrow" | "copy" | "take" | "share" | "freeze" | "weak" | "pin" | "drop")
                 && *self.peek_at(1) == Tok::Bang =>
             {
                 let action = match s.as_str() {
                     "borrow" => OwnershipOp::Borrow,
                     "copy" => OwnershipOp::Copy,
-                    "take" | "move" => OwnershipOp::Take,
+                    "take" => OwnershipOp::Take,
                     "share" => OwnershipOp::Share,
                     "freeze" => OwnershipOp::Freeze,
                     "weak" => OwnershipOp::Weak,
@@ -5111,6 +4960,54 @@ impl Parser {
         Ok(ExprKind::SuspLambda { params, ret, body })
     }
 
+    // Parenthesized parameter heads are only entered after an explicit
+    // fnc expression token or a local 'fnc name =' declaration. Keep the
+    // ordinary grouped-expression parser unchanged. This initial executable
+    // lane deliberately admits fully typed int/bool formals and results only.
+    fn parse_explicit_fnc_lambda(&mut self) -> R<ExprKind> {
+        if self.lambda_nesting >= MAX_LAMBDA_NESTING {
+            return Err(Diagnostic::new(self.pos(), "E_NESTING",
+                "nested lambda expressions exceed the safe compiler stack budget"));
+        }
+        self.lambda_nesting += 1;
+        let parsed = (|| -> R<ExprKind> {
+            self.expect(Tok::LParen, "'(' after explicit fnc marker")?;
+            let mut params = Vec::new();
+            let mut parameter_types = Vec::new();
+            if !self.eat(&Tok::RParen) {
+                loop {
+                    if params.len() >= MAX_PARAMS {
+                        return Err(Diagnostic::new(self.pos(), "E_SOURCE_LIMIT", "too many lambda parameters"));
+                    }
+                    let type_pos = self.pos();
+                    let ty = self.parse_lambda_type()?;
+                    if !matches!(ty.as_str(), "int" | "bool") {
+                        return Err(unsupported(type_pos, "explicit fnc expressions currently require int/bool parameters"));
+                    }
+                    let (name, pos) = self.ident("a lambda parameter")?;
+                    if params.contains(&name) {
+                        return Err(Diagnostic::new(pos, "E_DUPLICATE", format!("duplicate lambda parameter '{name}'")));
+                    }
+                    params.push(name);
+                    parameter_types.push(Some(ty));
+                    if self.eat(&Tok::RParen) { break; }
+                    self.expect(Tok::Comma, "',' or ')' after explicit fnc parameter")?;
+                }
+            }
+            self.expect(Tok::Colon, "':' before explicit fnc result type")?;
+            let type_pos = self.pos();
+            let ret = self.parse_lambda_type()?;
+            if !matches!(ret.as_str(), "int" | "bool") {
+                return Err(unsupported(type_pos, "explicit fnc expressions currently require int/bool results"));
+            }
+            self.expect(Tok::Arrow, "'->' before explicit fnc expression body")?;
+            let body = LambdaBody::Expression(Box::new(self.parse_expr()?));
+            Ok(ExprKind::Lambda { params, parameter_types, return_type: Some(ret), body })
+        })();
+        self.lambda_nesting -= 1;
+        parsed
+    }
+
     fn parse_lambda(&mut self) -> R<ExprKind> {
         if self.lambda_nesting >= MAX_LAMBDA_NESTING {
             return Err(Diagnostic::new(self.pos(), "E_NESTING",
@@ -5273,6 +5170,10 @@ impl Parser {
                 return Ok(Expr { kind: inner.kind, pos });
             }
             Tok::Ident(s) => match s.as_str() {
+                "fnc" if *self.peek_at(1) == Tok::LParen => {
+                    self.advance();
+                    self.parse_explicit_fnc_lambda()?
+                }
                 "borrow_mut" if *self.peek_at(1) == Tok::Bang => {
                     return Err(Diagnostic::new(pos, "E_SYNTAX", "use 'borrow! mut owner', not 'borrow_mut! owner'"));
                 }
@@ -5435,192 +5336,6 @@ fn describe(t: &Tok) -> String {
                 _ => "?",
             };
             format!("'{s}'")
-        }
-    }
-}
-
-// Syntax preview only. No AST capable of executing an actor effect is emitted.
-#[derive(Debug, PartialEq, Eq)]
-pub struct LifecycleSyntax {
-    pub binding: Option<String>,
-    pub operation: String,
-    pub operand: String,
-    pub destination: Option<String>,
-}
-
-impl Parser {
-    fn lifecycle_start(&self) -> bool {
-        let n = if self.is_word("const") && *self.peek_at(2) == Tok::Assign {
-            3
-        } else {
-            0
-        };
-        matches!(
-            self.word_at(n),
-            Some(
-                "checkpoint"
-                    | "fork"
-                    | "migrate"
-                    | "hibernate"
-                    | "restore"
-                    | "suspend"
-                    | "resume"
-                    | "terminate"
-            )
-        ) && *self.peek_at(n + 1) == Tok::Bang
-            && !(self.word_at(n + 2) == Some("eq") && self.joined_at(n + 1))
-    }
-
-    /// Exactly one statement. Reject trailing tokens even on direct API use.
-    pub fn parse_lifecycle_preview(&mut self) -> R<LifecycleSyntax> {
-        let syntax = self.lifecycle_statement()?;
-        self.expect(Tok::Eof, "end of lifecycle preview")?;
-        Ok(syntax)
-    }
-
-    fn lifecycle_statement(&mut self) -> R<LifecycleSyntax> {
-        if !self.lifecycle_start() {
-            return Err(self.expected("an actor lifecycle operation"));
-        }
-        let binding = if self.eat_word("const") {
-            let name = self.ident("a result name")?.0;
-            self.expect(Tok::Assign, "'='")?;
-            Some(name)
-        } else {
-            None
-        };
-        let pos = self.pos();
-        let op = self.word_at(0).ok_or_else(|| self.expected("operation"))?.to_owned();
-        self.advance();
-        if self.pos().line != pos.line
-            || Some(self.pos().col) != pos.col.checked_add(op.len() as u32)
-        {
-            return Err(Diagnostic::new(
-                self.pos(),
-                "E_BANG_KEYWORD_WHITESPACE",
-                "attach ! to the actor operation",
-            ));
-        }
-        self.advance();
-        if matches!(op.as_str(), "checkpoint" | "fork") != binding.is_some() {
-            return Err(Diagnostic::new(
-                pos,
-                "E_SYNTAX",
-                "only checkpoint! and fork! take a const result in this preview",
-            ));
-        }
-        let operand = if !matches!(op.as_str(), "fork" | "restore") && self.eat_word("actor") {
-            "actor".to_owned()
-        } else {
-            self.ident("a lifecycle operand")?.0
-        };
-        let destination = if op == "migrate" {
-            self.expect(Tok::Comma, "',' before destination")?;
-            Some(self.ident("a destination")?.0)
-        } else {
-            None
-        };
-        self.expect(Tok::Semi, "';' after lifecycle operation")?;
-        Ok(LifecycleSyntax {
-            binding,
-            operation: op,
-            operand,
-            destination,
-        })
-    }
-}
-
-#[cfg(test)]
-mod lifecycle_tests {
-    use super::*;
-    use crate::lexer::lex;
-    fn preview(source: &str) -> R<LifecycleSyntax> {
-        let mut p = Parser::new(lex(source)?);
-        p.parse_lifecycle_preview()
-    }
-    #[test]
-    fn lifecycle_forms() {
-        for (src, name, arg, dest, binding) in [
-            (
-                "const snapshot = checkpoint! actor;",
-                "checkpoint",
-                "actor",
-                None,
-                Some("snapshot"),
-            ),
-            (
-                "const replica = fork! snapshot;",
-                "fork",
-                "snapshot",
-                None,
-                Some("replica"),
-            ),
-            (
-                "migrate! actor, destination;",
-                "migrate",
-                "actor",
-                Some("destination"),
-                None,
-            ),
-            ("hibernate! actor;", "hibernate", "actor", None, None),
-            ("restore! snapshot;", "restore", "snapshot", None, None),
-            ("suspend! actor;", "suspend", "actor", None, None),
-            ("resume! actor;", "resume", "actor", None, None),
-            ("terminate! actor;", "terminate", "actor", None, None),
-        ] {
-            let syntax = preview(src).unwrap();
-            assert_eq!(
-                (
-                    syntax.operation.as_str(),
-                    syntax.operand.as_str(),
-                    syntax.destination.as_deref(),
-                    syntax.binding.as_deref()
-                ),
-                (name, arg, dest, binding)
-            );
-            let mut p = Parser::new(lex(src).unwrap());
-            assert_eq!(p.parse_stmt().err().unwrap().code, "E_UNSUPPORTED");
-            for tail in ["!x", "!(x)", "! (x)", "!/*gap*/ x", " ! x"] {
-                let bad = src.replace(&format!("! {arg}"), tail);
-                assert!(preview(&bad).is_err(), "{bad}");
-            }
-            for cmp in ["!=", "!eq"] {
-                let mut p = Parser::new(lex(&format!("{name}{cmp} other")).unwrap());
-                assert!(!p.lifecycle_start());
-                p.parse_expr().unwrap();
-                assert_eq!(p.peek(), &Tok::Eof);
-            }
-        }
-    }
-    #[test]
-    fn lifecycle_exact_input() {
-        for bad in ["migrate! a, b; resume! a;", "resume! actor; 0", "terminate! actor;;",
-            "const actor = checkpoint! a;", "restore! actor;", "migrate! actor, actor;",
-            "const x = fork! return;", "resume! a.b;", "resume! a();"] {
-            assert!(preview(bad).is_err(), "{bad}");
-        }
-        for gap in [" ", "\t", "\r", "\n", "\r\n", "\u{b}", "\u{c}", " /*gap*/ "] {
-            assert!(preview(&format!("resume!{gap}a;")).is_ok());
-        }
-        let mut p = Parser::new(lex("pub fnc main(): int { resume! actor; return 0; }").unwrap());
-        assert_eq!(p.parse_program().err().unwrap().code, "E_UNSUPPORTED");
-    }
-
-    #[test]
-    fn lifecycle_arity() {
-        for s in [
-            "migrate! a;",
-            "migrate! a b;",
-            "migrate! a, b, c;",
-            "migrate! a, ;",
-            "restore! ;",
-            "resume! a, b;",
-            "const x = fork! s, t;",
-            "const x = migrate! a, b;",
-            "checkpoint! a;",
-            "suspend! a",
-        ] {
-            assert!(preview(s).is_err(), "{s}");
         }
     }
 }
