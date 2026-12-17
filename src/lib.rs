@@ -104,6 +104,8 @@ pub mod target_typed;
 /// Parse and reject unsupported top-level type declaration contracts before guest emission.
 pub mod type_declarations;
 pub mod wasm;
+/// Opt-in closed two-argument mobile scalar guest profile.
+pub mod mobile_step_v1;
 
 pub use diag::{Diagnostic, Pos};
 
