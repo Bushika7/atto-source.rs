@@ -395,7 +395,7 @@ The fixture corpus is in `tests/fixtures/`:
 
 **Belongs in this repository:** The Rust-authored compiler frontend/backend, its documented .atto subset, source-to-Wasm generation, native Rust tests, and wasm32-unknown-unknown compiler artifact for the playground.
 
-**Belongs elsewhere:** The JavaScript transpiler (atto-source.js), the host-independent Wasm backend/runtime contract (atto-source.wasm), or the website/deployment (atto-playground / atto-lang.github.io).
+**Belongs elsewhere:** The JavaScript transpiler (atto-source.js), the host-independent Wasm backend/runtime contract (atto-runtime.wasm), or the website/deployment (atto-playground / atto-lang.github.io).
 
 **Safety and verification boundary:** A compiler compiled to browser Wasm is not proof that its emitted guests use Wasmtime in a browser. Browser guests use WebAssembly APIs/Workers; native Wasmtime claims require separate native execution receipts.
 
